@@ -5,42 +5,69 @@ import { ArrowRight, ArrowsLeftRight, FileText, X } from '@phosphor-icons/react'
 
 export type HandoffEngine = 'palm' | 'antigravity';
 export type HandoffTab = 'send' | 'inbox' | 'history';
+export type ReviewSource = { id: string; title: string };
+type ReviewTask = ReviewSource & { outputs: string[]; verification?: { status: string; passed: number; failed: number } };
+type ReportOutcome = 'passed' | 'findings' | 'blocked';
+type Report = { outcome: ReportOutcome; text: string; submitted: number };
 type ProjectRef = { engine: HandoffEngine; id: string; name: string };
 export type HandoffRecord = {
   id: string; state: 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled' | 'restored'; created: number;
   source: ProjectRef; target: ProjectRef; existing: boolean; notes: string; recent: string[];
   size: number; git: string | null; omitted: string[]; chat?: string; recovery?: boolean; selectable?: boolean;
+  task?: ReviewTask; report?: Report; version?: string;
 };
 type Change = { path: string; operation: 'add' | 'update' | 'delete' | 'conflict'; size?: number };
 type Review = { changes: Change[]; gitChange: boolean; gitConflict: boolean; targetVersion: string | null };
-type Detail = { record: HandoffRecord; review?: Review | null; reviewError?: string };
+type Detail = { record: HandoffRecord; review?: Review | null; reviewError?: string; versionStatus?: 'same' | 'changed' | 'unknown' };
 
 const names = { palm: '掌心助理', antigravity: 'Antigravity' };
 const phases = { draft: '待确认', pending: '待接手', applying: '结果待确认', accepted: '已接手', cancelled: '已撤回', restored: '已恢复' };
 const changes = { add: '新增', update: '修改', delete: '删除', conflict: '冲突' };
 const tabs: Record<HandoffTab, string> = { send: '转交当前项目', inbox: '待接手', history: '接替记录' };
+const outcomes: Record<ReportOutcome, string> = { passed: '通过', findings: '发现问题', blocked: '无法完成' };
+const versions = { same: '原项目与送审快照一致', changed: '原项目已变化，报告对应送审时的版本', unknown: '当前原项目版本暂无法核对' };
+
+function recordStatus(record: HandoffRecord) {
+  if (record.task) {
+    if (record.report) return '已提交报告';
+    if (record.state === 'pending') return '待复核';
+    if (record.state === 'accepted') return '待提交报告';
+  }
+  return phases[record.state];
+}
 
 async function request<T>(path = '', body?: object): Promise<T> {
   const headers = body ? { 'Content-Type': 'application/json' } : undefined;
   const result = await fetch('/api/handoffs' + path,
     { credentials: 'same-origin', cache: 'no-store', method: body ? 'POST' : 'GET',
       headers, body: body ? JSON.stringify(body) : undefined });
-  const value = await result.json().catch(() => null);
-  if (!result.ok || !value) throw new Error(value?.error || '接替服务暂时不可用，请稍后重试。');
+  const value: unknown = await result.json().catch(() => null);
+  if (!result.ok || !value) {
+    const message = value && typeof value === 'object' && 'error' in value && typeof value.error === 'string' ? value.error : '';
+    throw new Error(message || '接替服务暂时不可用，请稍后重试。');
+  }
   return value as T;
 }
 
 function makePrompt(record: HandoffRecord) {
+  if (record.task) {
+    const task = record.task;
+    const outputs = task.outputs.length ? '\n关联成果：\n' + task.outputs.map((name) => '- ' + name).join('\n') : '';
+    const verification = task.verification ? `\n来源侧已记录的验证：${task.verification.passed} 项通过，${task.verification.failed} 项失败。` : '';
+    return `请复核来自${names[record.source.engine]}的任务「${task.title}」。送审版本 ${record.version?.slice(0, 12) ?? ''}。` +
+      `\n\n复核范围\n${record.notes}${outputs}${verification}\n\n请在当前副本中检查，保持文件内容原样。说明发现的问题、文件和行号、建议修改以及无法验证的内容。请把报告直接写在回复中，我会手动提交。`;
+  }
   const recent = record.recent.length ? '\n\n来源侧最近任务\n' + record.recent.map((item) => '- ' + item).join('\n') : '';
   return `请接手来自${names[record.source.engine]}的项目「${record.source.name}」。\n\n交接说明\n${record.notes}${recent}`;
 }
 
 export type HandoffProps = {
   engine: HandoffEngine; project?: string | null; initial: HandoffTab;
+  reviewTask?: ReviewSource;
   onUse: (record: HandoffRecord, prompt: string) => void | Promise<void>;
 };
 
-export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) {
+export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: HandoffProps) {
   const [tab, setTab] = useState(initial);
   const [records, setRecords] = useState<HandoffRecord[]>([]);
   const [detail, setDetail] = useState<Detail>();
@@ -49,19 +76,23 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
   const [sourcePaths, setSourcePaths] = useState<string[]>([]);
   const [targetPaths, setTargetPaths] = useState<string[]>();
   const [confirmRestore, setConfirmRestore] = useState(false);
+  const [reportOutcome, setReportOutcome] = useState<ReportOutcome>('findings');
+  const [reportText, setReportText] = useState('');
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const notesId = useId();
+  const reportId = useId();
   const destination = engine === 'palm' ? 'antigravity' : 'palm';
+  const query = '?' + new URLSearchParams({ engine, ...(reviewTask && project ? { task: reviewTask.id, project } : {}) });
 
   useEffect(() => {
     let active = true;
-    request<{ items: HandoffRecord[] }>('?engine=' + engine)
+    request<{ items: HandoffRecord[] }>(query)
       .then(({ items }) => { if (active) setRecords(items); })
       .catch((problem: Error) => { if (active) setError(problem.message); });
     return () => { active = false; };
-  }, [engine]);
+  }, [query]);
 
   async function work(callback: () => Promise<void>) {
     if (busy) return;
@@ -73,7 +104,7 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
   }
 
   async function refresh() {
-    setRecords((await request<{ items: HandoffRecord[] }>('?engine=' + engine)).items);
+    setRecords((await request<{ items: HandoffRecord[] }>(query)).items);
   }
 
   function switchTo(next: HandoffTab) {
@@ -90,7 +121,7 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
     if (!project || !notes.trim()) return;
     void work(async () => {
       setPreview(undefined);
-      setDetail(await request<Detail>('/preview', { engine, project, notes, selection: choices ? sourcePaths : undefined }));
+      setDetail(await request<Detail>('/preview', { engine, project, notes, task: reviewTask?.id, selection: choices ? sourcePaths : undefined }));
     });
   }
 
@@ -98,10 +129,22 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
     void work(async () => {
       setPreview(undefined);
       setConfirmRestore(false);
-      const value = await request<Detail>('/' + record.id);
+      setReportText('');
+      const value = await request<Detail>('/' + record.id + '?engine=' + engine);
       setDetail(value);
       setTargetPaths(value.record.existing && value.review && !value.review.gitChange && value.review.changes.length
         ? value.review.changes.filter((change) => change.operation !== 'conflict').map((change) => change.path) : undefined);
+    });
+  }
+
+  function submitReport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!detail || !reportText.trim()) return;
+    const id = detail.record.id;
+    void work(async () => {
+      setDetail(await request<Detail>(`/${id}/report`, { engine, outcome: reportOutcome, text: reportText }));
+      setReportText('');
+      await refresh();
     });
   }
 
@@ -132,21 +175,25 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
 
   return <section className="handoff">
     <div className="handoff-tabs" aria-label="接替操作">
-      {(Object.keys(tabs) as HandoffTab[]).map((name) => <button key={name} type="button" disabled={busy}
-        aria-pressed={tab === name} onClick={() => switchTo(name)}>{tabs[name]}</button>)}
+      {(reviewTask ? ['send', 'history'] as const : Object.keys(tabs) as HandoffTab[]).map((name) => <button key={name} type="button" disabled={busy}
+        aria-pressed={tab === name} onClick={() => switchTo(name)}>{reviewTask ? name === 'send' ? '发起复核' : '复核记录' : tabs[name]}</button>)}
     </div>
     {error && <p className="handoff-error" role="alert">{error}</p>}
     {detail?.reviewError && <p className="handoff-error" role="status">{detail.reviewError}</p>}
     {detail ? <>
       <div className="handoff-summary">
         <div>
-          <h3>{detail.record.source.name}</h3>
+          <h3>{detail.record.task?.title ?? detail.record.source.name}</h3>
           <span>{names[detail.record.source.engine]} <ArrowRight size={14} aria-hidden /> {names[detail.record.target.engine]}</span>
         </div>
-        <strong>{phases[detail.record.state]}</strong>
+        <strong>{recordStatus(detail.record)}</strong>
       </div>
       <dl className="handoff-notes">
-        <dt>交接说明</dt><dd>{detail.record.notes}</dd>
+        <dt>{detail.record.task ? '复核范围' : '交接说明'}</dt><dd>{detail.record.notes}</dd>
+        {detail.record.task && <><dt>送审版本</dt><dd><code title={detail.record.version}>{detail.record.version?.slice(0, 12)}</code></dd>
+          {!!detail.record.task.outputs.length && <><dt>任务成果</dt><dd><ul>{detail.record.task.outputs.map((name) => <li key={name}>{name}</li>)}</ul></dd></>}
+          {detail.record.task.verification && <><dt>来源侧验证</dt><dd>{detail.record.task.verification.passed} 项通过，{detail.record.task.verification.failed} 项失败</dd></>}
+        </>}
         {!!detail.record.recent.length && <><dt>来源侧最近任务</dt><dd><ul>
           {detail.record.recent.map((item, index) => <li key={index}>{item}</li>)}
         </ul></dd></>}
@@ -180,13 +227,29 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
         </div>
       </div>}
       {confirmRestore && <p className="handoff-error">恢复会撤销本次合入。若合入后项目又有改动，系统会保留现状并提示你。</p>}
+      {detail.record.report ? <section className="handoff-notes">
+        <h3>复核报告 · {outcomes[detail.record.report.outcome]}</h3>
+        <p className="handoff-muted"><time>{new Date(detail.record.report.submitted).toLocaleString('zh-CN')}</time>
+          {detail.versionStatus && ` · ${versions[detail.versionStatus]}`}</p>
+        <p className="handoff-report-text">{detail.record.report.text}</p>
+      </section> : detail.record.task && detail.record.state === 'accepted' && detail.record.target.engine === engine &&
+        <form className="handoff-compose" onSubmit={submitReport}>
+          <label htmlFor={reportId + '-status'}>复核结论</label>
+          <select id={reportId + '-status'} value={reportOutcome} onChange={(event) => setReportOutcome(event.target.value as ReportOutcome)}>
+            {Object.entries(outcomes).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+          <label htmlFor={reportId}>复核报告</label>
+          <textarea id={reportId} rows={5} required value={reportText} maxLength={12000} disabled={busy}
+            placeholder="粘贴并检查复核结果，包含问题位置、建议和验证情况。" onChange={(event) => setReportText(event.target.value)} />
+          <button type="submit" className="handoff-action handoff-primary" disabled={busy || !reportText.trim()}>提交复核报告</button>
+        </form>}
       {!!detail.record.omitted.length && <details className="handoff-omitted"><summary>未纳入快照的路径</summary>
         <ul>{detail.record.omitted.map((name) => <li key={name}>{name}</li>)}</ul>
       </details>}
       <div className="handoff-actions">
         <button className="handoff-action" disabled={busy} type="button" onClick={() => { setDetail(undefined); setPreview(undefined); setError(''); }}>返回</button>
         {detail.record.state === 'draft' && <button className="handoff-action handoff-primary" type="button" disabled={busy}
-          onClick={() => act('send')}>确认转交</button>}
+          onClick={() => act('send')}>{detail.record.task ? '确认送审' : '确认转交'}</button>}
         {detail.record.state === 'pending' && detail.record.source.engine === engine && <button className="handoff-action"
           type="button" disabled={busy} onClick={() => act('cancel')}>撤回交接</button>}
         {detail.record.state === 'pending' && !plan && <button type="button" className="handoff-action"
@@ -194,20 +257,22 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
         {detail.record.target.engine === engine && (detail.record.state === 'pending' || detail.record.state === 'applying') && plan && <>
           {detail.record.state === 'pending' && <button className="handoff-action" type="button" disabled={busy} onClick={() => view(detail.record)}>刷新差异</button>}
           <button className="handoff-action handoff-primary" type="button" disabled={busy || cannotAccept}
-            onClick={() => act('accept')}>{detail.record.state === 'applying' ? '核对接手结果' : detail.record.existing ? '确认合入' : '接手项目'}</button>
+            onClick={() => act('accept')}>{detail.record.state === 'applying' ? '核对接手结果' : detail.record.task ? '接收复核副本' : detail.record.existing ? '确认合入' : '接手项目'}</button>
         </>}
         {detail.record.state === 'accepted' && detail.record.target.engine === engine && <button
           className="handoff-action handoff-primary" type="button" disabled={busy}
-          onClick={() => void work(async () => onUse(detail.record, makePrompt(detail.record)))}>打开接替对话</button>}
+          onClick={() => void work(async () => onUse(detail.record, makePrompt(detail.record)))}>{detail.record.task ? '打开复核对话' : '打开接替对话'}</button>}
         {detail.record.state === 'accepted' && detail.record.target.engine === engine && detail.record.recovery &&
           <button className="handoff-action" type="button" disabled={busy}
             onClick={() => confirmRestore ? act('restore') : setConfirmRestore(true)}>{confirmRestore ? '确认恢复' : '恢复到合入前'}</button>}
       </div>
     </> : tab === 'send' ? project ?
       <form className="handoff-compose" onSubmit={draft}>
-        <label htmlFor={notesId}>交接说明</label>
+        {reviewTask && <h3>{reviewTask.title}</h3>}
+        {reviewTask && <p className="handoff-muted">送审使用当前项目的快照。接收后由你发送复核任务和提交报告。</p>}
+        <label htmlFor={notesId}>{reviewTask ? '复核范围' : '交接说明'}</label>
         <textarea id={notesId} rows={4} required maxLength={3000} value={notes}
-          placeholder="例如：提纲已完成。请补充两个课堂案例，最后保存正式讲义。"
+          placeholder={reviewTask ? '例如：请检查边界条件，并核对测试覆盖。' : '例如：提纲已完成。请补充两个课堂案例，最后保存正式讲义。'}
           onChange={(event) => setNotes(event.target.value)} />
         <button type="button" className="handoff-action" disabled={busy} onClick={() => void work(async () => {
           const result = await request<{ files: Change[]; git: string | null }>('/choices', { engine, project });
@@ -223,14 +288,14 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
         </fieldset>}
         <p className="handoff-muted">每次最多 500 个文件，共 32 MiB。已暂存文件按工作区内容传递。</p>
         <button type="submit" className="handoff-action handoff-primary" disabled={!notes.trim() || busy}>
-          <ArrowsLeftRight size={17} aria-hidden />{busy ? '正在读取项目…' : `预览转交给${names[destination]}`}
+          <ArrowsLeftRight size={17} aria-hidden />{busy ? '正在读取项目…' : reviewTask ? '预览复核副本' : `预览转交给${names[destination]}`}
         </button>
       </form> : <p className="handoff-muted">先选择一个项目，再转交。</p> : <>
       {!list.length && <p className="handoff-muted">{busy ? '正在读取…' : tab === 'inbox' ? '暂无待接手项目。' : '暂无接替记录。'}</p>}
       <ul className="handoff-records">{list.map((record) => <li key={record.id}>
         <button type="button" disabled={busy} onClick={() => view(record)}>
-          <span><strong>{record.source.name}</strong><small>{names[record.source.engine]} → {names[record.target.engine]}</small></span>
-          <span>{phases[record.state]} <ArrowRight size={15} aria-hidden /></span>
+          <span><strong>{record.task?.title ?? record.source.name}</strong><small>{names[record.source.engine]} → {names[record.target.engine]}</small></span>
+          <span>{recordStatus(record)} <ArrowRight size={15} aria-hidden /></span>
         </button>
       </li>)}</ul>
     </>}
@@ -253,7 +318,7 @@ export function HandoffDialog({ onClose, ...options }: HandoffProps & { onClose:
     onCancel={(event) => { event.preventDefault(); onClose(); }}
     onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <div className="handoff-shell">
-      <header><h2 id={title}>项目接替</h2><button type="button" aria-label="关闭" onClick={onClose}><X size={20} /></button></header>
+      <header><h2 id={title}>{options.reviewTask ? '任务复核' : '项目接替'}</h2><button type="button" aria-label="关闭" onClick={onClose}><X size={20} /></button></header>
       <HandoffPanel {...options} />
     </div>
   </dialog>;

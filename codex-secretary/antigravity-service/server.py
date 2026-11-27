@@ -1125,6 +1125,15 @@ class HandoffHandler(Handler):
             else:
                 workdir = "repository" if body["package"]["manifest"]["git"] else None
             try:
+                if action == "review-task":
+                    task = found("""
+                        SELECT t.id,substr(t.prompt,1,240) AS title,t.results,t.status,t.needs_review
+                        FROM turns t JOIN chats c ON c.id=t.chat_id WHERE c.project_id=? AND t.id=?
+                    """, (project_id, body.get("task")), "任务不存在。")
+                    if task["status"] != "completed" or task["needs_review"]:
+                        raise PublicError("只能从已完成的任务发起复核。", 409)
+                    return self.send_json({"id": task["id"], "title": task["title"],
+                                           "outputs": ["outbox/" + name for name in json.loads(task["results"])[:20]]})
                 if action == "snapshot":
                     value = snapshot(root, workdir, body.get("data") is True, body.get("selection"))
                     if body.get("data") is not True:
@@ -1152,7 +1161,7 @@ class HandoffHandler(Handler):
                             db.execute("INSERT OR IGNORE INTO projects (id,name,created,workdir) VALUES (?,?,?,?)",
                                        (project_id, name, now(), workdir))
                         db.execute("INSERT OR IGNORE INTO chats (id,project_id,title,session_id,updated) VALUES (?,?,?,?,?)",
-                                   (chat_id, project_id, "项目接替", None, now()))
+                                   (chat_id, project_id, "项目复核" if body.get("reviewCopy") is True else "项目接替", None, now()))
                     return self.send_json({"chat": chat_id})
             except HandoffError as error:
                 raise PublicError(str(error), 409) from None

@@ -56,7 +56,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { splitKnowledgeReference, withKnowledgeReference, replaceReferenceQuestion, type KnowledgeReference } from './knowledge-reference';
 import KnowledgeReferenceCard from './knowledge-reference-card';
-import { HandoffDialog, type HandoffRecord, type HandoffTab } from './handoff';
+import { HandoffDialog, type HandoffRecord, type HandoffTab, type ReviewSource } from './handoff';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1540,6 +1540,7 @@ export default function Home() {
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenMenu>();
   const [handoffTab, setHandoffTab] = useState<HandoffTab>();
+  const [handoffTask, setHandoffTask] = useState<ReviewSource>();
   const [projectDialog, setProjectDialog] = useState<ProjectDialog>();
   const [projectDialogBusy, setProjectDialogBusy] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTargetDialog>();
@@ -4156,7 +4157,7 @@ export default function Home() {
   return (
     <main className="app-shell">
       {handoffTab && <HandoffDialog engine="palm" project={projectReadOnly ? null : projectId} initial={handoffTab}
-        onClose={() => setHandoffTab(undefined)} onUse={openHandoff} />}
+        reviewTask={handoffTask} onClose={() => { setHandoffTab(undefined); setHandoffTask(undefined); }} onUse={openHandoff} />}
       {view === "chat" && threadId && (
         <a
           className="thread-export-floating"
@@ -4372,10 +4373,10 @@ export default function Home() {
                 <DotsThree size={22} weight="bold" />
               </button>
               {openMenu === "project-actions" && <div role="menu">
-                <button onClick={() => { setOpenMenu(undefined); setHandoffTab("inbox"); }}>
+                <button onClick={() => { setOpenMenu(undefined); setHandoffTask(undefined); setHandoffTab("inbox"); }}>
                   <ArrowsLeftRight size={17} />项目接替
                 </button>
-                <button disabled={projectReadOnly} onClick={() => { setOpenMenu(undefined); setHandoffTab("send"); }}>
+                <button disabled={projectReadOnly} onClick={() => { setOpenMenu(undefined); setHandoffTask(undefined); setHandoffTab("send"); }}>
                   <ArrowsLeftRight size={17} />转交给 Antigravity
                 </button>
                 <button onClick={() => openProjectDialog("create")}>
@@ -5195,6 +5196,14 @@ export default function Home() {
                         </span>
                         <b>{task.submissionPending ? "待核对" : taskStatusLabel(task.status)}</b>
                       </button>
+                      {task.status === 'completed' && !task.submissionPending && <div className="task-cross-review">
+                        <button type="button" disabled={projectReadOnly} onClick={() => {
+                          setHandoffTask({ id: task.taskId, title: task.title }); setHandoffTab('send');
+                        }}>请 Antigravity 复核</button>
+                        <button type="button" onClick={() => {
+                          setHandoffTask({ id: task.taskId, title: task.title }); setHandoffTab('history');
+                        }}>复核记录</button>
+                      </div>}
                       {(task.submissionPending || (task.outputPaths?.length ?? 0) > 0 ||
                         ["failed", "interrupted"].includes(task.status)) && (
                         <div className="task-actions">

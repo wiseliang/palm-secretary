@@ -27,8 +27,9 @@ function Message({ error }: { error: string }) {
 
 type TaskPage = { tasks: Task[]; next: number | null };
 
-export function TasksPanel({ projectId, onOpen, onRefresh }: {
+export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
   projectId: string; onOpen: (chatId: string, turnId: string) => void; onRefresh: () => void;
+  onCrossReview: (task: Task, tab: 'send' | 'history') => void;
 }) {
   const [page, setPage] = useState<TaskPage>({ tasks: [], next: null });
   const [busy, setBusy] = useState(true);
@@ -109,6 +110,10 @@ export function TasksPanel({ projectId, onOpen, onRefresh }: {
             <div className="ag-panel-actions">
               <button type="button" className="ag-link-button" onClick={() => onOpen(task.chat_id, task.id)}>查看对话 <ArrowRight size={14} /></button>
               {!!task.needs_review && <button type="button" className="ag-button" disabled={busy} onClick={() => void inspect(task.id)}>核对成果</button>}
+              {task.status === 'completed' && <>
+                <button type="button" className="ag-button" onClick={() => onCrossReview(task, 'send')}>请掌心助理复核</button>
+                <button type="button" className="ag-link-button" onClick={() => onCrossReview(task, 'history')}>复核记录</button>
+              </>}
             </div>
             {review?.id === task.id && (
               <div className="ag-review">

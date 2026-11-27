@@ -13,7 +13,7 @@ import { downloadHref, exportHref, post, upload, type FileItem, type Turn, type 
 import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
 import { useWorkspace } from './use-workspace';
 import { ExportLink, ModelsPanel, SearchPanel, TasksPanel, UsagePanel, statusText } from './management';
-import { HandoffPanel, type HandoffRecord, type HandoffTab } from '../handoff';
+import { HandoffPanel, type HandoffRecord, type HandoffTab, type ReviewSource } from '../handoff';
 
 const suggestions = [
   { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
@@ -136,6 +136,7 @@ export default function Workspace() {
   const { data, fault, refresh, switching, isCurrent } = useWorkspace();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [handoffTab, setHandoffTab] = useState<HandoffTab>('inbox');
+  const [handoffTask, setHandoffTask] = useState<ReviewSource>();
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const inFlight = useRef(false);
@@ -372,7 +373,7 @@ export default function Workspace() {
         <button type="button" aria-current={navPanel === null ? 'page' : undefined} onClick={() => setPanel(null)}><ChatCircleDots size={18} aria-hidden />对话</button>
         <button type="button" aria-haspopup="dialog" data-active={navPanel === 'tasks'} disabled={!projectId || switching} onClick={(event) => openPanel('tasks', event.currentTarget)}><ClockCounterClockwise size={18} aria-hidden />任务</button>
         <button type="button" aria-label="打开文件" aria-haspopup="dialog" data-active={navPanel === 'files'} disabled={!projectId || switching} onClick={(event) => showFiles('outbox', event.currentTarget)}><FolderOpen size={18} aria-hidden />文件</button>
-        <button type="button" aria-haspopup="dialog" data-active={navPanel === 'handoffs'} onClick={(event) => { setHandoffTab('inbox'); openPanel('handoffs', event.currentTarget); }}><ArrowsLeftRight size={18} aria-hidden />接替</button>
+        <button type="button" aria-haspopup="dialog" data-active={navPanel === 'handoffs'} onClick={(event) => { setHandoffTask(undefined); setHandoffTab('inbox'); openPanel('handoffs', event.currentTarget); }}><ArrowsLeftRight size={18} aria-hidden />接替</button>
       </nav>}
       {!data || signedOut ? (
         <main className="ag-gate" id="ag-conversation">
@@ -468,7 +469,7 @@ export default function Workspace() {
       )}
       {panel && data && !signedOut && (
         <Dialog key={panel} title={
-          panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'handoffs' ? '项目接替' : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
+          panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'handoffs' ? (handoffTask ? '任务复核' : '项目接替') : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
         } wide={panel === 'files' || panel === 'tasks' || panel === 'search' || panel === 'usage' || panel === 'handoffs'} onClose={() => setPanel(null)}>
           {panel === 'projects' && <ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} />}
           {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
@@ -484,14 +485,15 @@ export default function Workspace() {
               await navigator.clipboard.writeText(text);
               setNotice({ text: '授权链接已复制。' });
             })} />}
-          {panel === 'tasks' && projectId && <TasksPanel key={projectId} projectId={projectId} onOpen={chooseChat} onRefresh={() => void refresh()} />}
+          {panel === 'tasks' && projectId && <TasksPanel key={projectId} projectId={projectId} onOpen={chooseChat} onRefresh={() => void refresh()}
+            onCrossReview={(task, tab) => { setHandoffTask({ id: task.id, title: task.title }); setHandoffTab(tab); openPanel('handoffs'); }} />}
           {panel === 'search' && projectId && <SearchPanel key={projectId} projectId={projectId} onOpen={chooseChat} />}
           {panel === 'models' && projectId && !activeProject?.archived && <ModelsPanel key={projectId} projectId={projectId} selected={activeProject?.model} onChange={() => void refresh()} />}
           {panel === 'usage' && <UsagePanel />}
-          {panel === 'handoffs' && <HandoffPanel engine="antigravity" project={activeProject?.archived ? null : projectId}
-            initial={handoffTab} onUse={openHandoff} />}
+          {panel === 'handoffs' && <HandoffPanel engine="antigravity" project={activeProject?.archived && !handoffTask ? null : projectId}
+            initial={handoffTab} reviewTask={handoffTask} onUse={openHandoff} />}
           {panel === 'tools' && <div className="ag-tool-list">
-            <button type="button" className="ag-button" disabled={!!activeProject?.archived} onClick={() => { setHandoffTab('send'); openPanel('handoffs'); }}><ArrowsLeftRight size={18} aria-hidden />转交给掌心助理</button>
+            <button type="button" className="ag-button" disabled={!!activeProject?.archived} onClick={() => { setHandoffTask(undefined); setHandoffTab('send'); openPanel('handoffs'); }}><ArrowsLeftRight size={18} aria-hidden />转交给掌心助理</button>
             <button type="button" className="ag-button" onClick={() => openPanel('tasks')}><ClockCounterClockwise size={18} aria-hidden />任务中心</button>
             <button type="button" className="ag-button" onClick={() => openPanel('search')}><MagnifyingGlass size={18} aria-hidden />搜索项目</button>
             <button type="button" className="ag-button" disabled={!ready || !!activeProject?.archived} onClick={() => openPanel('models')}><SlidersHorizontal size={18} aria-hidden />模型设置</button>

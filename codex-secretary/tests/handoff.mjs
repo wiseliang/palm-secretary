@@ -230,6 +230,51 @@ try {
   assert.equal((await api('POST', '/' + dirtyReturn.record.id + '/restore', { engine: 'palm' })).record.state, 'restored');
   assert.deepEqual(await readFile(path.join(dirtyWork, 'extra.bin')), Buffer.from([0, 100, 27]));
   assert.deepEqual(await readFile(path.join(dirtyWork, '.git', 'index')), index);
+  const palmReviewId = 'review-turn-1';
+  await projects.rememberThread('review-thread', source.id, '讲义修改');
+  await projects.rememberTask(palmReviewId, 'review-thread', source.id, '复核讲义边界');
+  const ask = { engine: 'palm', project: source.id, task: palmReviewId, notes: '请检查遗漏的案例。' };
+  await api('POST', '/preview', ask, 409);
+  await projects.finishTask('review-thread', palmReviewId, 'completed');
+  const reviewRequest = await api('POST', '/preview', ask);
+  assert.equal(reviewRequest.record.task.title, '复核讲义边界');
+  assert.equal(reviewRequest.record.existing, false);
+  assert.match(reviewRequest.record.target.name, /^复核/u);
+  assert.match(reviewRequest.record.version, /^[0-9a-f]{64}$/);
+  await send(reviewRequest.record);
+  const reportBody = { engine: 'antigravity', outcome: 'findings', text: 'outbox/提纲.md:1 缺少边界案例。' };
+  await api('POST', '/' + reviewRequest.record.id + '/report', reportBody, 409);
+  const reviewCopy = (await accept(reviewRequest.record, null)).record;
+  const reviewCopyPath = path.join(root, reviewCopy.target.id);
+  assert.equal((await agWeb('GET', `/state?project=${reviewCopy.target.id}&chat=${reviewCopy.chat}`)).turns.length, 0);
+  await writeFile(path.join(reviewCopyPath, 'outbox', '提纲.md'), '副本中的试改');
+  await begin('antigravity', reviewCopy.target.id, '交回复核副本', 409);
+  await api('POST', '/' + reviewRequest.record.id + '/report', { ...reportBody, engine: 'palm' }, 409);
+  await api('POST', '/' + reviewRequest.record.id + '/report', reportBody);
+  await api('POST', '/' + reviewRequest.record.id + '/report', reportBody);
+  await api('POST', '/' + reviewRequest.record.id + '/report', { ...reportBody, text: '重复覆盖' }, 409);
+  const original = await api('GET', `?engine=palm&project=${source.id}&task=${palmReviewId}`);
+  assert.equal(original.items.length, 1);
+  assert.equal(original.items[0].report.text, reportBody.text);
+  assert.equal((await api('GET', '/' + reviewRequest.record.id + '?engine=palm')).versionStatus, 'same');
+  assert.equal(await readFile(path.join(palm, 'outbox', '提纲.md'), 'utf8'), '# 提纲\n');
+  await writeFile(path.join(palm, 'outbox', '提纲.md'), '后续新版本');
+  assert.equal((await api('GET', '/' + reviewRequest.record.id + '?engine=palm')).versionStatus, 'changed');
+
+  const agTaskId = 'f'.repeat(32);
+  const agChat = await agWeb('POST', '/chats', { project: reverseSource.id, title: 'AG 源任务' });
+  execFileSync('/usr/bin/python3', ['-c', `import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO turns (id,chat_id,prompt,status,created) VALUES (?,?,?,?,?)", (sys.argv[2],sys.argv[3],"检查课程例子","completed",1))`,
+    path.join(state, 'app.sqlite3'), agTaskId, agChat.id]);
+  const reverseReview = await api('POST', '/preview', { engine: 'antigravity', project: reverseSource.id, task: agTaskId, notes: '请复核案例。' });
+  await send(reverseReview.record);
+  await accept(reverseReview.record, null);
+  await api('POST', '/' + reverseReview.record.id + '/report', { engine: 'palm', outcome: 'passed', text: '已检查，案例正确。' });
+  await server.close();
+  await start();
+  assert.equal((await api('GET', `?engine=antigravity&project=${reverseSource.id}&task=${agTaskId}`)).items[0].report.outcome, 'passed');
+  console.log('Manual reviews passed: both ways, completed-task validation, independent copies, report publication, version drift and restart.');
   console.log('Handoff passed: both ways, restart, conflicts, clean shallow Git, selective dirty Git, partial apply, preserved index and guarded restore.');
 } finally {
   if (server) await server.close();

@@ -15,6 +15,8 @@ type Manifest = { files: Record<string, Entry>; git: { head: string; shallow: st
 type Snapshot = { name: string; manifest: Manifest; recent: string[] };
 type Package = { manifest: Manifest; files: Record<string, string>; bundle: unknown };
 type ProjectRef = { engine: Engine; id: string; name: string };
+type ReviewTask = { id: string; title: string; outputs: string[]; verification?: { status: string; passed: number; failed: number } };
+type ReviewReport = { outcome: 'passed' | 'findings' | 'blocked'; text: string; submitted: number };
 type Operation = 'add' | 'update' | 'delete' | 'conflict';
 type Change = { path: string; operation: Operation; size?: number };
 type Review = { targetVersion: string | null; changes: Change[]; gitChange: boolean; gitConflict: boolean;
@@ -24,6 +26,7 @@ type Handoff = {
   id: string; state: Phase; created: number; source: ProjectRef; target: ProjectRef;
   existing: boolean; base: Manifest | null; incoming: Manifest; notes: string; recent: string[];
   applied?: Review; accepted?: number; chat?: string; selection?: string[]; shared?: Manifest; recovery?: boolean;
+  task?: ReviewTask; report?: ReviewReport;
 };
 type Body = Record<string, unknown>;
 type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
@@ -31,6 +34,7 @@ type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
 const ENGINE = z.enum(['palm', 'antigravity']);
 const ID = z.string().uuid();
 const PROJECT = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const TASK = z.string().min(1).max(128).regex(/^[a-zA-Z0-9:_-]+$/);
 const PATHS = z.array(z.string().min(3).max(768)).max(500).transform((files) => [...new Set(files)].sort());
 const WIRE = 46 * 1024 * 1024;
 
@@ -164,7 +168,8 @@ function visible(record: Handoff) {
   const { incoming, source, target, ...fields } = record;
   return { id: fields.id, state: fields.state, created: fields.created, notes: fields.notes, recent: fields.recent,
     source, target, existing: record.existing, size: incoming.size, git: incoming.git?.head ?? null,
-    omitted: incoming.omitted, chat: fields.chat, recovery: record.recovery === true, selectable: record.existing };
+    omitted: incoming.omitted, chat: fields.chat, recovery: record.recovery === true, selectable: record.existing,
+    version: incoming.version, task: record.task, report: record.report };
 }
 
 function sharedAfter(record: Handoff, plan: Review): Manifest {
@@ -180,6 +185,7 @@ function sharedAfter(record: Handoff, plan: Review): Manifest {
 }
 
 function relation(record: Handoff, engine: Engine, project: string) {
+  if (record.task) return undefined;
   return record.source.engine === engine && record.source.id === project ? record.target
     : record.target.engine === engine && record.target.id === project ? record.source : undefined;
 }
@@ -246,6 +252,16 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   function palmRecent(project: string) {
     return projects.listTasks(project).slice(0, 4).map((task) => task.title.slice(0, 140));
   }
+  async function sourceTask(engine: Engine, project: string, id: string): Promise<ReviewTask> {
+    if (engine === 'antigravity') return antigravity<ReviewTask>(socket, { action: 'review-task', project, task: id });
+    palmRef(project);
+    const task = projects.listTasks(project).find((item) => item.taskId === id);
+    if (!task || task.status !== 'completed' || task.submissionPending) throw new HandoffIssue('只能从已完成的任务发起复核');
+    const result = task.developmentResult?.verification;
+    return { id, title: task.title.slice(0, 240), outputs: task.outputPaths.slice(0, 20),
+      verification: result && { status: result.status, passed: result.commands.filter((command) => command.status === 'passed').length,
+        failed: result.commands.filter((command) => command.status === 'failed').length } };
+  }
   async function snapshot(ref: Pick<ProjectRef, 'engine' | 'id'>, selection?: 'all' | 'choices' | string[]): Promise<Snapshot> {
     if (ref.engine === 'antigravity') {
       const value = await antigravity<Snapshot>(socket, { action: 'snapshot', project: ref.id, selection });
@@ -282,7 +298,7 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   async function apply(record: Handoff, plan: Review, data: Package) {
     const payload = { action: 'install', id: record.id, name: record.target.name, package: data,
       targetVersion: plan.targetVersion, gitChange: plan.gitChange, selective: Boolean(record.selection),
-      changes: plan.changes.map((entry) => entry.path) };
+      changes: plan.changes.map((entry) => entry.path), reviewCopy: Boolean(record.task) };
     if (record.target.engine === 'antigravity') {
       return antigravity<{ chat: string }>(socket, { ...payload, project: record.target.id });
     }
@@ -296,8 +312,6 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
       return { chat: undefined };
     });
   }
-  function checkEngine(value: unknown) { return ENGINE.parse(value); }
-
   function get(endpoint: string, operation: (request: FastifyRequest) => Promise<unknown>) {
     app.get(endpoint, async (request, reply) => run(request, reply, operation));
   }
@@ -318,9 +332,11 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   function id(request: FastifyRequest) { return ID.parse((request.params as { id?: string }).id); }
 
   get('/api/handoffs', async (request) => {
-    const engine = checkEngine((request.query as { engine?: string }).engine);
+    const query = z.object({ engine: ENGINE, project: z.string().regex(PROJECT).optional(), task: TASK.optional() }).parse(request.query);
+    const { engine } = query;
     return { items: (await all()).filter((record) => record.state !== 'draft' &&
-      (record.source.engine === engine || record.target.engine === engine)).slice(0, 40).map(visible) };
+      (query.task ? record.task?.id === query.task && record.source.engine === engine && record.source.id === query.project
+        : record.source.engine === engine || record.target.engine === engine)).slice(0, 40).map(visible) };
   });
   post('/api/handoffs/choices', async (request) => serial(async () => {
     const { engine, project } = z.object({ engine: ENGINE, project: z.string().regex(PROJECT) }).parse(request.body);
@@ -329,28 +345,33 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   }));
   post('/api/handoffs/preview', async (request) => serial(async () => {
     const body = z.object({ engine: ENGINE, project: z.string().regex(PROJECT), notes: z.string().trim().min(1).max(3000),
-      selection: PATHS.optional() }).parse(request.body);
+      selection: PATHS.optional(), task: TASK.optional() }).parse(request.body);
     if (body.selection?.some((name) => !name.startsWith('work/'))) throw new HandoffIssue('只可选择 Git 工作区文件', 400);
-    const from = await snapshot({ engine: body.engine, id: body.project }, body.selection);
     const items = await all();
-    const last = items.filter((record) => record.state === 'accepted' && relation(record, body.engine, body.project))
+    if (items.some((record) => record.task && record.state === 'accepted' &&
+        record.target.engine === body.engine && record.target.id === body.project)) {
+      throw new HandoffIssue('复核副本请通过复核记录提交报告');
+    }
+    const task = body.task ? await sourceTask(body.engine, body.project, body.task) : undefined;
+    const from = await snapshot({ engine: body.engine, id: body.project }, body.selection);
+    const last = task ? undefined : items.filter((record) => record.state === 'accepted' && relation(record, body.engine, body.project))
       .sort((a, b) => (b.accepted ?? 0) - (a.accepted ?? 0))[0];
     const related = last && relation(last, body.engine, body.project);
     const base = last?.shared ?? last?.incoming;
     const other: Engine = body.engine === 'palm' ? 'antigravity' : 'palm';
-    const busy = items.find((record) => ['pending', 'applying'].includes(record.state) && relation(record, body.engine, body.project));
+    const busy = !task && items.find((record) => ['pending', 'applying'].includes(record.state) && relation(record, body.engine, body.project));
     if (busy) throw new HandoffIssue('这个项目已有待接手的交接，请先完成或撤回');
     const existing = items.find((record) => record.state === 'draft' && record.source.engine === body.engine &&
       record.source.id === body.project && record.incoming.version === from.manifest.version && record.notes === body.notes &&
-      record.target.id === (related?.id ?? record.target.id) && record.base?.version === base?.version);
+      record.task?.id === task?.id && record.target.id === (related?.id ?? record.target.id) && record.base?.version === base?.version);
     const newId = randomUUID();
     const record: Handoff = existing ?? {
       id: newId, state: 'draft', created: Date.now(),
       source: { engine: body.engine, id: body.project, name: from.name },
       target: related ?? { engine: other, id: other === 'palm' ? `p-${newId}` : newId.replaceAll('-', ''),
-        name: from.name },
+        name: task ? `复核 · ${from.name}`.slice(0, 50) : from.name },
       existing: Boolean(related), base: base ?? null, incoming: from.manifest, notes: body.notes, recent: from.recent,
-      selection: body.selection,
+      selection: body.selection, task,
     };
     const plan = await review(record);
     if (!existing) await save(record.id, 'json', record);
@@ -361,12 +382,15 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
     if (record.state === 'pending') return { record: visible(record) };
     if (record.state !== 'draft') throw new HandoffIssue('这份交接已经处理');
     const items = await all();
+    if (record.task && items.some((item) => item.id !== record.id && item.task?.id === record.task?.id &&
+        item.source.engine === record.source.engine && item.source.id === record.source.id &&
+        ['pending', 'applying'].includes(item.state))) throw new HandoffIssue('这个任务已有待接收的复核');
     if (items.filter((item) => item.state === 'pending' || item.state === 'applying').length >= 10) {
       throw new HandoffIssue('已有 10 份待处理交接，请先完成或撤回旧交接');
     }
-    if (items.some((item) => (item.state === 'pending' || item.state === 'applying') &&
+    if (!record.task && items.some((item) => (item.state === 'pending' || item.state === 'applying') &&
         relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('这个项目已有待接手的交接');
-    if (items.some((item) => item.state === 'accepted' && (item.accepted ?? 0) >= record.created &&
+    if (!record.task && items.some((item) => item.state === 'accepted' && (item.accepted ?? 0) >= record.created &&
         relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('项目交接记录已更新，请重新预览');
     const payload = await pack(record.source, record.selection);
     if (payload.manifest.version !== record.incoming.version) throw new HandoffIssue('源项目内容已变化，请重新预览');
@@ -383,7 +407,25 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
         throw error;
       }
     }
-    return { record: visible(record), review: record.applied ?? null };
+    let versionStatus: 'same' | 'changed' | 'unknown' | undefined;
+    const engine = (request.query as { engine?: string })?.engine;
+    if (record.report && engine === record.source.engine) {
+      try {
+        const current = await snapshot(record.source, record.selection);
+        versionStatus = current.manifest.version === record.incoming.version ? 'same' : 'changed';
+      } catch {
+        versionStatus = 'unknown';
+        if (record.incoming.git) {
+          try {
+            const { manifest } = await snapshot(record.source, 'all');
+            const files = record.selection ? record.selection : Object.keys({ ...record.incoming.files, ...manifest.files });
+            if (manifest.git?.head !== record.incoming.git.head ||
+                files.some((file) => !equal(record.incoming.files[file], manifest.files[file]))) versionStatus = 'changed';
+          } catch { /* The current workspace cannot be compared reliably. */ }
+        }
+      }
+    }
+    return { record: visible(record), review: record.applied ?? null, versionStatus };
   });
   get('/api/handoffs/:id/file', async (request) => {
     const name = z.string().min(3).max(768).parse((request.query as { path?: unknown }).path);
@@ -461,6 +503,21 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
     else await writes.reserve(record.target.id, () => codexIdle(record.target.id), async () =>
       local(helper, { ...body, ...palmRef(record.target.id) }));
     await setState(record, 'restored');
+    return { record: visible(record) };
+  }));
+  post('/api/handoffs/:id/report', async (request) => serial(async () => {
+    const record = await read<Handoff>(id(request));
+    const body = z.object({ engine: ENGINE, outcome: z.enum(['passed', 'findings', 'blocked']),
+      text: z.string().trim().min(1).max(12000) }).parse(request.body);
+    if (!record.task || record.state !== 'accepted' || record.target.engine !== body.engine) {
+      throw new HandoffIssue('请在接收侧打开已接手的复核后提交报告');
+    }
+    if (record.report) {
+      if (record.report.outcome === body.outcome && record.report.text === body.text) return { record: visible(record) };
+      throw new HandoffIssue('复核报告已提交。需要补充时可从原任务再次发起复核');
+    }
+    record.report = { outcome: body.outcome, text: body.text, submitted: Date.now() };
+    await save(record.id, 'json', record);
     return { record: visible(record) };
   }));
   post('/api/handoffs/:id/cancel', async (request) => serial(async () => {
