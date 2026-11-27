@@ -91,6 +91,9 @@ def google_login():
 def main():
     hello = json.loads(sys.stdin.buffer.readline(256))
     if hello.get("mode") == "acp":
+        cwd = hello.get("cwd")
+        if isinstance(cwd, str) and re.fullmatch(r"/var/lib/palm-antigravity-workspaces/[0-9a-f]{32}/repository", cwd):
+            os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=cwd)
         send({"ok": True})
         os.execv(AGY, [AGY, "acp", "--sandbox", "--disable-telemetry",
                        "--include-default-customizations=false"])

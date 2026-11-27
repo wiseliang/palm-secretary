@@ -9,3 +9,11 @@ React 页面在 app/antigravity 中。Python 网页服务通过受保护的 Unix
 - 执行账号使用 Google OAuth。余额读取官方 CLI 的 /usage 和 /credits，终端需由账号持有人完成首次设置。积分未启用时原样显示该状态。
 - 服务启动对现有 SQLite 做添加字段迁移。升级前先在服务空闲时备份数据库。工作文件目录和账户配置由部署端维护。
 - 在本目录运行 python3 tests/smoke.py 和 python3 tests/usage.py。测试使用模拟 ACP 和临时目录。
+
+## 双向项目接替
+
+掌心助理 API 管理确认记录和暂存快照。Antigravity 只通过独立的 `handoff.sock` 交换文件。创建专用组 `palm-handoff`，给 `palm-secretary-api.service` 和 `palm-antigravity.service` 加 `SupplementaryGroups=palm-handoff`，并给 Antigravity 网页服务加 `Environment=PALM_HANDOFF_GROUP=palm-handoff`。这个套接字的权限是 `0660`。HTTPS 网关继续使用原有 `web.sock`。掌心助理默认从同一发布目录运行 `antigravity-service/handoff_files.py`，也可通过 `PALM_HANDOFF_HELPER` 和 `PALM_HANDOFF_SOCKET` 指定部署位置。
+
+升级时同时安装 `server.py`、`worker.py` 和 `handoff_files.py`。先等待两侧任务结束，再重启服务。文件上限为 500 个、32 MiB，Git 包计入总大小。Git 项目支持当前提交及可达历史，要求工作树干净。交回原项目时仅接受可快进的提交。目标项目的文件校验和合入使用 Linux `renameat2`，要求暂存与项目位于同一文件系统。
+
+在 `codex-secretary` 运行 `npm run build:server` 和 `node tests/handoff.mjs`，使用临时数据验证双向接替、重复提交、进程重启、冲突和干净的浅克隆 Git 项目。

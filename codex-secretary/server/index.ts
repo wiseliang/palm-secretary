@@ -29,6 +29,7 @@ import { registerQuizRoutes } from './quiz-routes.js';
 import { createStorageCleanupPlan, executeStorageCleanup } from './storage-cleanup.js';
 import { historyPage } from './history-page.js';
 import { createDownloadTicket, verifyDownloadTicket, downloadRange } from './download-ticket.js';
+import { ProjectWrites, registerHandoffRoutes } from './handoff-routes.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: '127.0.0.1' });
 const bridge = new CodexBridge();
@@ -43,6 +44,7 @@ const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 type TurnAcceptance = { threadId: string; payload: { turn?: { id?: string } }; replayed?: boolean; clientRequestId: string };
 const pendingTurnRequests = new Map<string, Promise<TurnAcceptance | undefined>>();
 const projects = new ProjectStore(config.workspace);
+const projectWrites = new ProjectWrites();
 const sessions = new SessionStore(path.join(config.workspace, '.palm', 'revoked-sessions.json'), config.sessionSecret);
 const socketSessions = new Map<SocketLike, string>();
 const execFileAsync = promisify(execFile);
@@ -120,6 +122,20 @@ function requireOwner(request: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 registerKnowledgeRoutes(app, config.knowledgeRoot, requireOwner);
+
+app.addHook('preHandler', async (request, reply) => {
+  if (request.method === 'GET' || request.method === 'HEAD' || !authenticated(request) || !originAllowed(request)) return;
+  const route = request.routeOptions.url ?? '';
+  const params = request.params as { id?: string } | undefined;
+  const query = request.query as { projectId?: string } | undefined;
+  const projectId = route.startsWith('/api/files') ? query?.projectId ?? 'default'
+    : route.startsWith('/api/projects/:id') ? params?.id : undefined;
+  if (!projectId) return;
+  try { projectWrites.track(request, projectId); }
+  catch { return reply.code(409).send({ error: '项目正在接替，请稍后重试' }); }
+});
+app.addHook('onResponse', async (request) => { projectWrites.finish(request); });
+app.addHook('onError', async (request) => { projectWrites.finish(request); });
 
 function loginRateLimitKey(request: FastifyRequest): string {
   const cloudflareIp = request.headers['cf-connecting-ip'];
@@ -281,6 +297,12 @@ bridge.on('message', async (message: Record<string, unknown>) => {
 });
 let bridgeWasOffline = false;
 let bridgeRecoveryPending = false;
+registerHandoffRoutes(app, {
+  workspace: config.workspace, projects, requireOwner, writes: projectWrites,
+  helper: process.env.PALM_HANDOFF_HELPER ?? path.resolve('antigravity-service/handoff_files.py'),
+  socket: process.env.PALM_HANDOFF_SOCKET ?? '/run/palm-antigravity/handoff.sock',
+  codexIdle: (id) => !bridgeRecoveryPending && !startingProjects.has(id) && !projects.hasRunningTask(id),
+});
 let bridgeOnlinePending = false;
 let bridgeRecoveryGeneration = 0;
 const reconciler = new TaskReconciler(
@@ -907,6 +929,7 @@ async function cleanupExpiredUploadParts(): Promise<number> {
   let removed = 0;
   const cutoff = Date.now() - UPLOAD_PART_TTL_MS;
   for (const project of projects.listProjects()) {
+    if (projectWrites.isReserved(project.id)) continue;
     const entries = await readdir(projects.inbox(project.id), { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isFile() || !/^\.upload-[0-9a-f-]{36}\.part$/i.test(entry.name)) continue;
@@ -1189,6 +1212,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
       const storageMaintenance = message.maintenance === 'storage';
       if (disk.tasksPaused && !storageMaintenance) throw new Error('磁盘可用空间低于安全线；请开启“存储维护模式”后再执行清理任务');
       if (storageMaintenance && message.attachments?.length) throw new Error('存储维护模式不接收新附件，请直接说明要检查或清理的内容');
+      projectWrites.assertAvailable(message.projectId);
       if (startingProjects.has(message.projectId) || projects.hasRunningTask(message.projectId)) throw new Error('当前项目已有任务正在运行，请等待完成后再开始新任务');
       if (cliUpdateInFlight) throw new Error('Codex CLI 正在更新，请稍后提交任务');
       startingProjects.add(message.projectId);

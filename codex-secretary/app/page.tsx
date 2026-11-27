@@ -16,6 +16,7 @@ import {
   Archive,
   ArrowClockwise,
   ArrowUp,
+  ArrowsLeftRight,
   BookOpen,
   CaretDown,
   ChatCircleDots,
@@ -55,6 +56,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { splitKnowledgeReference, withKnowledgeReference, replaceReferenceQuestion, type KnowledgeReference } from './knowledge-reference';
 import KnowledgeReferenceCard from './knowledge-reference-card';
+import { HandoffDialog, type HandoffRecord, type HandoffTab } from './handoff';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1537,6 +1539,7 @@ export default function Home() {
   const [cleanupSelection, setCleanupSelection] = useState<'releases' | 'codex' | 'both'>('releases');
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenMenu>();
+  const [handoffTab, setHandoffTab] = useState<HandoffTab>();
   const [projectDialog, setProjectDialog] = useState<ProjectDialog>();
   const [projectDialogBusy, setProjectDialogBusy] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTargetDialog>();
@@ -2915,6 +2918,25 @@ export default function Home() {
     setView("chat");
   }
 
+  async function openHandoff(record: HandoffRecord, prompt: string) {
+    if (projectId === record.target.id && (projectBusy || projectReadOnly)) throw new Error('请先结束当前任务或恢复项目，再打开接替对话');
+    const key = `palm:draft:${record.target.id}`;
+    const current = window.localStorage.getItem(key) ?? '';
+    const next = !current || current === prompt || current.endsWith(`\n\n${prompt}`) ? current || prompt : `${current}\n\n${prompt}`;
+    if (next.length > 50_000) throw new Error('当前项目的草稿太长，请先保存草稿再打开接替对话');
+    await loadProjects();
+    window.localStorage.setItem(key, next);
+    setHandoffTab(undefined);
+    setShowArchived(false);
+    if (projectId !== record.target.id) setProjectId(record.target.id);
+    else {
+      newConversation();
+      setDraft(next);
+      void loadProjectCore(record.target.id);
+    }
+    setView('chat');
+  }
+
   async function createProject(name: string) {
     const response = await fetch("/api/projects", {
       method: "POST",
@@ -4133,6 +4155,8 @@ export default function Home() {
 
   return (
     <main className="app-shell">
+      {handoffTab && <HandoffDialog engine="palm" project={projectReadOnly ? null : projectId} initial={handoffTab}
+        onClose={() => setHandoffTab(undefined)} onUse={openHandoff} />}
       {view === "chat" && threadId && (
         <a
           className="thread-export-floating"
@@ -4348,6 +4372,12 @@ export default function Home() {
                 <DotsThree size={22} weight="bold" />
               </button>
               {openMenu === "project-actions" && <div role="menu">
+                <button onClick={() => { setOpenMenu(undefined); setHandoffTab("inbox"); }}>
+                  <ArrowsLeftRight size={17} />项目接替
+                </button>
+                <button disabled={projectReadOnly} onClick={() => { setOpenMenu(undefined); setHandoffTab("send"); }}>
+                  <ArrowsLeftRight size={17} />转交给 Antigravity
+                </button>
                 <button onClick={() => openProjectDialog("create")}>
                   <Plus size={17} weight="bold" />
                   新建项目

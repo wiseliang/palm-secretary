@@ -1,0 +1,401 @@
+"""Local project snapshots and atomic installation, shared by both workspace owners."""
+import base64
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+MAX_BYTES = 32 * 1024 ** 2
+MAX_FILES = 500
+MAX_WIRE = 46 * 1024 ** 2
+MIN_FREE = 4 * 1024 ** 3
+RESERVED = {".git", ".palm", ".palm-handoff", ".codex", ".gemini", ".antigravity", ".ssh",
+            ".gnupg", ".npmrc", ".netrc", ".git-credentials", "__pycache__", "node_modules", ".venv", ".next"}
+SECTIONS = {"inbox", "outbox", "work"}
+TOKEN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+HASH = re.compile(r"[0-9a-f]{40}")
+
+
+class HandoffError(Exception):
+    pass
+
+
+def forbidden(name):
+    lower = name.lower()
+    return (lower in RESERVED or lower.startswith((".env", ".upload-")) or ".part-" in lower
+            or lower.endswith((".pem", ".key", ".p12", ".pfx")) or lower in {"id_rsa", "id_ed25519"})
+
+
+def file_path(value):
+    if not isinstance(value, str) or len(value.encode("utf-8")) > 768:
+        raise HandoffError("接替清单中有无效的文件路径。")
+    parts = value.split("/")
+    if (len(parts) < 2 or len(parts) > 20 or parts[0] not in SECTIONS
+            or any(item in {"", ".", ".."} or "\\" in item or forbidden(item)
+                   or any(ord(char) < 32 or ord(char) == 127 for char in item) for item in parts[1:])):
+        raise HandoffError("接替清单中有无效或受保护的文件路径。")
+    return parts[0], Path(*parts[1:])
+
+
+def directory(root, workdir):
+    if not workdir:
+        return root
+    raw = PurePosixPath(workdir)
+    if raw.is_absolute() or any(part in {".", ".."} or forbidden(part) for part in raw.parts):
+        raise HandoffError("该项目的工作目录暂不支持接替。")
+    current = root
+    for part in raw.parts:
+        current /= part
+        if current.is_symlink():
+            raise HandoffError("该项目的工作目录包含符号链接。")
+    return current
+
+
+def git(root, *args, allowed=(0,)):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
+               GIT_OPTIONAL_LOCKS="0")
+    result = subprocess.run(["/usr/bin/git", "-C", str(root), "-c", f"safe.directory={root}",
+                             "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
+                            env=env, capture_output=True, timeout=22)
+    if result.returncode not in allowed:
+        raise HandoffError("Git 无法核对或恢复这个版本。请先检查仓库状态。")
+    return result.stdout, result.returncode
+
+
+def git_files(root, project_root):
+    metadata = root / ".git"
+    if not metadata.exists() and not metadata.is_symlink():
+        return None, None
+    if metadata.is_symlink() or not metadata.is_dir():
+        raise HandoffError("该 Git 工作树使用外部元数据，首版暂不支持接替。")
+    if (metadata / "objects" / "info" / "alternates").exists():
+        raise HandoffError("该仓库依赖外部 Git 对象，首版暂不支持接替。")
+    if git(root, "config", "--get-regexp", r"^filter\.", allowed=(0, 1))[1] == 0:
+        raise HandoffError("该仓库启用了 Git 文件过滤器，首版暂不支持接替。")
+    managed = ["inbox", "outbox", ".palm-handoff", "AGENTS.md"] if root == project_root else []
+    tracked = {}
+    for row in git(root, "ls-files", "--stage", "-z")[0].split(b"\0"):
+        if not row:
+            continue
+        info, raw_name = row.split(b"\t", 1)
+        mode, _, stage = info.decode("ascii").split()
+        name = raw_name.decode("utf-8")
+        if mode not in {"100644", "100755"} or stage != "0":
+            raise HandoffError("Git 项目包含子模块、符号链接或未解决的冲突。")
+        if root == project_root and name.split("/")[0] in {"inbox", "outbox"}:
+            raise HandoffError("Git 跟踪了项目的附件或成果目录。")
+        file_path("work/" + name)
+        tracked[name] = mode == "100755"
+    excluded = [f":(exclude,top){name}" for name in managed if name not in tracked]
+    status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".", *excluded)[0]
+    if status:
+        raise HandoffError("Git 工作区还有未提交的改动。请先提交或整理，再转交。")
+    head = git(root, "rev-parse", "--verify", "HEAD")[0].decode().strip()
+    if not HASH.fullmatch(head):
+        raise HandoffError("该 Git 仓库的对象格式暂不支持接替。")
+    shallow_path = metadata / "shallow"
+    shallow = shallow_path.read_text().splitlines() if shallow_path.is_file() else []
+    if len(shallow) > MAX_FILES or any(not HASH.fullmatch(item) for item in shallow):
+        raise HandoffError("Git 浅克隆信息无效。")
+    return {"head": head, "shallow": sorted(shallow)}, tracked
+
+
+def read_regular(source, remaining, dir_fd=None):
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise HandoffError("接替只复制普通文件。")
+        if info.st_size > remaining:
+            raise HandoffError("本次接替超过 32 MiB 上限。")
+        data = stream.read(remaining + 1)
+    if len(data) > remaining:
+        raise HandoffError("本次接替超过 32 MiB 上限。")
+    return data, bool(info.st_mode & 0o111)
+
+
+def read_project_file(root, source, remaining):
+    relative = source.relative_to(root)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(root, flags)
+    try:
+        for part in relative.parts[:-1]:
+            next_dir = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = next_dir
+        return read_regular(relative.name, remaining, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def manifest_version(manifest):
+    canonical = {key: manifest[key] for key in ("files", "git", "omitted")}
+    data = json.dumps(canonical, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def snapshot(root, workdir=None, include_data=False):
+    if root.is_symlink() or not root.is_dir():
+        raise HandoffError("项目文件夹不可用。")
+    cwd = directory(root, workdir)
+    if not cwd.is_dir():
+        raise HandoffError("该项目的工作目录不存在。")
+    repository, tracked = git_files(cwd, root)
+    files, payload, omitted = {}, {}, []
+    total = 0
+
+    def add(section, name, source, executable=None):
+        nonlocal total
+        key = f"{section}/{name}"
+        file_path(key)
+        if len(files) >= MAX_FILES:
+            raise HandoffError("本次接替超过 500 个文件上限。")
+        data, mode = read_project_file(root, source, MAX_BYTES - total)
+        total += len(data)
+        files[key] = {"size": len(data), "hash": hashlib.sha256(data).hexdigest(),
+                      "executable": mode if executable is None else executable}
+        if include_data:
+            payload[key] = base64.b64encode(data).decode("ascii")
+
+    def walk(section, base, prefix=""):
+        if base.is_symlink():
+            raise HandoffError("附件或成果目录为符号链接，无法安全接替。")
+        if not base.is_dir():
+            return
+        for entry in sorted(base.iterdir()):
+            relative = prefix + entry.name
+            if section == "work" and base == root and entry.name in {"inbox", "outbox", "AGENTS.md"}:
+                continue
+            if forbidden(entry.name) or entry.is_symlink():
+                if entry.name not in {".palm-handoff"} and len(omitted) < 40:
+                    omitted.append(f"{section}/{relative}")
+                continue
+            file_path(f"{section}/{relative}")
+            if entry.is_dir():
+                walk(section, entry, relative + "/")
+            elif entry.is_file():
+                add(section, relative, entry)
+            else:
+                raise HandoffError("项目含有无法安全复制的特殊文件。")
+
+    for section in ("inbox", "outbox"):
+        walk(section, root / section)
+    if tracked is None:
+        walk("work", cwd)
+    else:
+        for name, executable in tracked.items():
+            add("work", name, cwd / name, executable)
+
+    result = {"files": files, "git": repository, "omitted": sorted(omitted), "size": total}
+    result["version"] = manifest_version(result)
+    if not include_data:
+        return result
+    bundle = None
+    if repository:
+        with tempfile.TemporaryDirectory() as scratch:
+            location = Path(scratch) / "repository.bundle"
+            git(cwd, "bundle", "create", str(location), "HEAD")
+            if git(cwd, "rev-parse", "--verify", "HEAD")[0].decode().strip() != repository["head"]:
+                raise HandoffError("Git 版本刚刚发生变化，请重新预览。")
+            data, _ = read_regular(location, MAX_BYTES - total)
+            bundle = {"data": base64.b64encode(data).decode("ascii"), "hash": hashlib.sha256(data).hexdigest()}
+    return {"manifest": result, "files": payload, "bundle": bundle}
+
+
+def receipt(root, token):
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        raise HandoffError("交接编号无效。")
+    marker = root / ".palm-handoff"
+    if marker.is_symlink():
+        raise HandoffError("项目的接替记录不可用。")
+    return (marker / token).is_file() and not (marker / token).is_symlink()
+
+
+def copy_local_tree(root, staged):
+    remaining = 128 * 1024 ** 2
+
+    def bounded_copy(source, dest):
+        nonlocal remaining
+        info = os.lstat(source)
+        remaining -= info.st_size
+        if not stat.S_ISREG(info.st_mode) or remaining < 0:
+            raise HandoffError("原项目的本地文件过大或含特殊文件，暂不能安全合入。")
+        return shutil.copy2(source, dest)
+
+    shutil.copytree(root, staged, symlinks=True, copy_function=bounded_copy)
+
+
+def checked_package(package):
+    manifest = package["manifest"]
+    if manifest_version(manifest) != manifest["version"] or set(package["files"]) != set(manifest["files"]):
+        raise HandoffError("交接文件清单校验失败。")
+    if len(manifest["files"]) > MAX_FILES:
+        raise HandoffError("交接清单超过文件数量上限。")
+    total = 0
+    for name, entry in manifest["files"].items():
+        file_path(name)
+        data = base64.b64decode(package["files"][name], validate=True)
+        total += len(data)
+        if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["hash"]:
+            raise HandoffError("交接文件校验失败。")
+    if manifest["git"]:
+        layout = manifest["git"]
+        if not HASH.fullmatch(layout["head"]) or any(not HASH.fullmatch(item) for item in layout["shallow"]):
+            raise HandoffError("交接的 Git 版本无效。")
+        bundle = base64.b64decode(package["bundle"]["data"], validate=True)
+        total += len(bundle)
+        if hashlib.sha256(bundle).hexdigest() != package["bundle"]["hash"]:
+            raise HandoffError("交接的 Git 版本校验失败。")
+    if total > MAX_BYTES:
+        raise HandoffError("本次接替超过 32 MiB 上限。")
+    return manifest
+
+
+def safe_destination(folder, relative):
+    dest = folder
+    for part in relative.parts:
+        dest /= part
+        if dest.is_symlink():
+            raise HandoffError("目标路径中出现符号链接，请先处理后再合入。")
+    return dest
+
+
+def apply_git(cwd, git_info, package, scratch, new):
+    if new:
+        cwd.mkdir(parents=True, exist_ok=True)
+        git(cwd, "init", "--initial-branch=main")
+    metadata = cwd / ".git"
+    if git_info["shallow"]:
+        previous = (metadata / "shallow").read_text().splitlines() if (metadata / "shallow").is_file() else []
+        (metadata / "shallow").write_text("\n".join(sorted(set(previous + git_info["shallow"]))) + "\n")
+    bundle = scratch / "incoming.bundle"
+    bundle.write_bytes(base64.b64decode(package["bundle"]["data"], validate=True))
+    git(cwd, "bundle", "unbundle", str(bundle))
+    head = git_info["head"]
+    if not new and git(cwd, "merge-base", "--is-ancestor", "HEAD", head, allowed=(0, 1))[1]:
+        raise HandoffError("交回的 Git 版本无法快进。请先在两边核对提交。")
+    git(cwd, "reset", "--hard", head)
+    if git(cwd, "rev-parse", "HEAD")[0].decode().strip() != head:
+        raise HandoffError("接替后的 Git 版本校验失败。")
+
+
+def exchange(first, second):
+    operation = ctypes.CDLL(None, use_errno=True).renameat2
+    operation.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if operation(-100, os.fsencode(first), -100, os.fsencode(second), 2) != 0:
+        raise HandoffError("项目卷暂不支持原子合入，原项目仍可使用。")
+
+
+def install(root, workdir, body, group=False):
+    token = body["id"]
+    if root.is_dir() and receipt(root, token):
+        return
+    package = body["package"]
+    incoming = checked_package(package)
+    creating = body["targetVersion"] is None
+    requested = body["changes"]
+    if root.exists() == creating or root.is_symlink():
+        raise HandoffError("目标项目版本已变化，请重新核对交接。")
+    if not creating:
+        old = snapshot(root, workdir)
+        if old["version"] != body["targetVersion"]:
+            raise HandoffError("目标项目文件已变化，请重新核对差异。")
+    if shutil.disk_usage(root.parent).free < MIN_FREE + 128 * 1024 ** 2:
+        raise HandoffError("磁盘空间不足，暂时无法接替。")
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".palm-handoff-stage-") as temporary:
+        scratch = Path(temporary)
+        staged = scratch / "project"
+        if creating:
+            staged.mkdir(mode=0o770 if group else 0o700)
+            if group:
+                staged.chmod(0o2770)
+            for section in ("inbox", "outbox"):
+                (staged / section).mkdir(mode=0o770 if group else 0o700)
+            (staged / "AGENTS.md").write_text("# 项目工作区\n\n附件在项目的 inbox，成果保存到项目的 outbox。交接说明由用户在对话中确认。\n")
+        else:
+            copy_local_tree(root, staged)
+        cwd = directory(staged, workdir)
+        if incoming["git"] and body["gitChange"]:
+            apply_git(cwd, incoming["git"], package, scratch, creating)
+        for name in sorted(requested, key=lambda item: (-item.count("/"), item)):
+            if name in incoming["files"]:
+                continue
+            section, relative = file_path(name)
+            if section == "work" and incoming["git"]:
+                continue
+            parent = cwd if section == "work" else staged / section
+            dest = safe_destination(parent, relative)
+            dest.unlink(missing_ok=True)
+            while dest.parent != parent:
+                dest = dest.parent
+                try:
+                    dest.rmdir()
+                except OSError:
+                    break
+        for name in sorted(requested):
+            entry = incoming["files"].get(name)
+            if entry is None:
+                continue
+            section, relative = file_path(name)
+            if section == "work" and incoming["git"]:
+                continue
+            dest = safe_destination(cwd if section == "work" else staged / section, relative)
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o770 if group else 0o700)
+            if dest.exists():
+                dest.unlink()
+            dest.write_bytes(base64.b64decode(package["files"][name], validate=True))
+            dest.chmod((0o660 if group else 0o600) | ((0o110 if group else 0o100) if entry["executable"] else 0))
+        actual = snapshot(staged, workdir)
+        if any(actual["files"].get(name) != incoming["files"].get(name) for name in requested):
+            raise HandoffError("暂存文件与交接清单不一致，原项目仍可继续使用。")
+        marker = staged / ".palm-handoff"
+        if marker.is_symlink():
+            raise HandoffError("目标项目的接替记录不可写。")
+        marker.mkdir(mode=0o700, exist_ok=True)
+        with (marker / token).open("x") as evidence:
+            evidence.write(incoming["version"] + "\n")
+            evidence.flush()
+            os.fsync(evidence.fileno())
+        if creating:
+            os.rename(staged, root)
+        else:
+            if snapshot(root, workdir)["version"] != body["targetVersion"]:
+                raise HandoffError("目标项目文件刚刚发生变化，请重新核对差异。")
+            exchange(root, staged)
+        fd = os.open(root.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def local_command(body):
+    root = Path(body["root"])
+    action = body["action"]
+    if action == "snapshot":
+        return snapshot(root, body.get("workdir"), body.get("data", False))
+    if action == "receipt":
+        return {"applied": root.is_dir() and receipt(root, body["id"])}
+    if action == "install":
+        install(root, body.get("workdir"), body)
+        return {"ok": True}
+    raise HandoffError("接替操作无效。")
+
+
+if __name__ == "__main__":
+    try:
+        source = sys.stdin.buffer.read(MAX_WIRE + 1)
+        if len(source) > MAX_WIRE:
+            raise HandoffError("交接数据超过服务上限。")
+        print(json.dumps(local_command(json.loads(source)), ensure_ascii=True))
+    except HandoffError as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=True))
+    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        print(json.dumps({"error": "项目文件或 Git 操作未完成。原项目仍可继续使用。"}, ensure_ascii=True))

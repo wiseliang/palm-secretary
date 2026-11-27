@@ -202,6 +202,18 @@ export class ProjectStore {
     return project;
   }
 
+  async registerHandoffProject(id: string, name: string, repository: boolean): Promise<Project> {
+    const existing = this.state.projects.find((project) => project.id === id);
+    if (existing) return existing;
+    if (!/^p-[0-9a-f-]{36}$/.test(id)) throw new Error('接替项目编号无效');
+    const now = new Date().toISOString();
+    const project = { id, name, directory: id, createdAt: now, updatedAt: now,
+      workdir: repository ? 'repository' : undefined };
+    this.state.projects.push(project);
+    await this.persist();
+    return project;
+  }
+
   async setProjectWorkdir(id: string, workdir?: string): Promise<Project> {
     const project = this.getProject(id);
     const normalized = workdir?.trim().replaceAll('\\', '/');

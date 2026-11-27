@@ -1,0 +1,394 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
+import path from 'node:path';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import type { ProjectStore } from './project-store.js';
+
+type Engine = 'palm' | 'antigravity';
+type Entry = { hash: string; size: number; executable: boolean };
+type Manifest = { files: Record<string, Entry>; git: { head: string; shallow: string[] } | null; size: number; version: string; omitted: string[] };
+type Snapshot = { name: string; manifest: Manifest; recent: string[] };
+type Package = { manifest: Manifest; files: Record<string, string>; bundle: unknown };
+type ProjectRef = { engine: Engine; id: string; name: string };
+type Operation = 'add' | 'update' | 'delete' | 'conflict';
+type Change = { path: string; operation: Operation; size?: number };
+type Review = { targetVersion: string | null; changes: Change[]; gitChange: boolean; gitConflict: boolean };
+type Phase = 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled';
+type Handoff = {
+  id: string; state: Phase; created: number; source: ProjectRef; target: ProjectRef;
+  existing: boolean; base: Manifest | null; incoming: Manifest; notes: string; recent: string[];
+  applied?: Review; accepted?: number; chat?: string;
+};
+type Body = Record<string, unknown>;
+type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
+
+const ENGINE = z.enum(['palm', 'antigravity']);
+const ID = z.string().uuid();
+const PROJECT = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const WIRE = 46 * 1024 * 1024;
+
+class HandoffIssue extends Error {
+  constructor(message: string, readonly status = 409) { super(message); }
+}
+
+export class ProjectWrites {
+  private readonly reserved = new Set<string>();
+  private readonly active = new Map<string, number>();
+  private readonly requests = new WeakMap<FastifyRequest, () => void>();
+
+  assertAvailable(project: string) {
+    if (this.reserved.has(project)) throw new HandoffIssue('项目正在接替，请稍后重试');
+  }
+
+  track(request: FastifyRequest, project: string) {
+    this.assertAvailable(project);
+    this.active.set(project, (this.active.get(project) ?? 0) + 1);
+    this.requests.set(request, () => {
+      const remaining = (this.active.get(project) ?? 1) - 1;
+      if (remaining) this.active.set(project, remaining);
+      else this.active.delete(project);
+    });
+  }
+
+  finish(request: FastifyRequest) {
+    this.requests.get(request)?.();
+    this.requests.delete(request);
+  }
+
+  async reserve<T>(project: string, available: () => boolean, action: () => Promise<T>): Promise<T> {
+    this.assertAvailable(project);
+    if (this.active.has(project) || !available()) throw new HandoffIssue('项目有执行中、待核对的任务或文件操作，请等它结束');
+    this.reserved.add(project);
+    try { return await action(); }
+    finally { this.reserved.delete(project); }
+  }
+
+  isReserved(project: string) { return this.reserved.has(project); }
+}
+
+function local<T>(helper: string, body: Body): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const proc = execFile('/usr/bin/python3', [helper], { timeout: 87_000, maxBuffer: WIRE, encoding: 'utf8' },
+      (error, stdout) => {
+        if (error) return reject(new HandoffIssue('项目文件服务未确认结果，请稍后检查交接记录', 503));
+        try {
+          const result = JSON.parse(stdout);
+          if (typeof result.error === 'string') return reject(new HandoffIssue(result.error));
+          resolve(result as T);
+        } catch { reject(new HandoffIssue('项目文件服务响应无效', 503)); }
+      });
+    proc.stdin?.once('error', () => undefined);
+    proc.stdin?.end(JSON.stringify(body));
+  });
+}
+
+function antigravity<T>(socketPath: string, body: Body): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(body));
+    const connection = httpRequest({ socketPath, path: '/handoff', method: 'POST', timeout: 88_000,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length } }, (response) => {
+      let total = 0;
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > WIRE) connection.destroy(new Error('handoff response too large'));
+        else chunks.push(chunk);
+      });
+      response.on('end', () => {
+        try {
+          const value = JSON.parse(Buffer.concat(chunks).toString());
+          if (response.statusCode !== 200) return reject(new HandoffIssue(
+            typeof value.error === 'string' ? value.error : 'Antigravity 暂时无法接替', response.statusCode ?? 503,
+          ));
+          resolve(value as T);
+        } catch { reject(new HandoffIssue('Antigravity 接替服务响应无效', 503)); }
+      });
+      response.on('error', () => reject(new HandoffIssue('Antigravity 接替连接中断', 503)));
+    });
+    connection.on('timeout', () => connection.destroy(new Error('handoff timeout')));
+    connection.on('error', () => reject(new HandoffIssue('Antigravity 接替服务暂时不可用', 503)));
+    connection.end(payload);
+  });
+}
+
+function equal(first: Entry | undefined, second: Entry | undefined) {
+  return first?.hash === second?.hash && first?.executable === second?.executable;
+}
+
+export function compareHandoff(base: Manifest | null, incoming: Manifest, current: Manifest | null): Review {
+  const changes: Change[] = [];
+  const before = base?.files ?? {};
+  const after = incoming.files;
+  const destination = current?.files ?? {};
+  const names = new Set([...Object.keys(before), ...Object.keys(after)]);
+  const finalPaths = new Set(Object.keys(destination));
+  for (const name of [...names].sort()) {
+    const from = before[name], to = after[name], atTarget = destination[name];
+    if (equal(from, to) || equal(to, atTarget)) continue;
+    const conflict = !equal(from, atTarget);
+    changes.push({ path: name, operation: conflict ? 'conflict' : !to ? 'delete' : atTarget ? 'update' : 'add', size: to?.size });
+    if (!conflict) {
+      if (to) finalPaths.add(name);
+      else finalPaths.delete(name);
+    }
+  }
+  for (const item of changes) {
+    if (item.operation === 'delete' || item.operation === 'conflict') continue;
+    const parts = item.path.split('/');
+    if (parts.some((_, index) => index > 1 && finalPaths.has(parts.slice(0, index).join('/'))) ||
+        [...finalPaths].some((name) => name.startsWith(item.path + '/'))) item.operation = 'conflict';
+  }
+  const oldHead = base?.git?.head ?? null;
+  const newHead = incoming.git?.head ?? null;
+  const currentHead = current?.git?.head ?? null;
+  const gitChange = newHead !== oldHead && newHead !== currentHead;
+  const gitConflict = Boolean(current && (Boolean(current.git) !== Boolean(incoming.git) ||
+    (gitChange && oldHead !== currentHead)));
+  return { targetVersion: current?.version ?? null, changes, gitChange, gitConflict };
+}
+
+function visible(record: Handoff) {
+  const { incoming, source, target, ...fields } = record;
+  return { id: fields.id, state: fields.state, created: fields.created, notes: fields.notes, recent: fields.recent,
+    source, target, existing: record.existing, size: incoming.size, git: incoming.git?.head ?? null,
+    omitted: incoming.omitted, chat: fields.chat };
+}
+
+function relation(record: Handoff, engine: Engine, project: string) {
+  return record.source.engine === engine && record.source.id === project ? record.target
+    : record.target.engine === engine && record.target.id === project ? record.source : undefined;
+}
+
+export function registerHandoffRoutes(app: FastifyInstance, options: {
+  workspace: string; helper: string; socket: string; projects: ProjectStore; requireOwner: RequireOwner;
+  writes: ProjectWrites; codexIdle: (project: string) => boolean;
+}) {
+  const { workspace, projects, helper, socket, requireOwner, writes, codexIdle } = options;
+  const ledger = path.join(workspace, '.palm', 'handoffs');
+  let chain = Promise.resolve<void>(undefined);
+  let waiting = 0;
+
+  function serial<T>(work: () => Promise<T>): Promise<T> {
+    if (waiting >= 8) throw new HandoffIssue('接替操作正在处理，请稍后刷新', 429);
+    waiting++;
+    const result = chain.then(work).finally(() => { waiting--; });
+    chain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  function ledgerFile(id: string, type = 'json') { return path.join(ledger, `${ID.parse(id)}.${type}`); }
+
+  async function save(id: string, type: string, value: unknown) {
+    await mkdir(ledger, { recursive: true, mode: 0o700 });
+    const location = ledgerFile(id, type);
+    const temporary = path.join(ledger, randomUUID() + '.tmp');
+    try {
+      const file = await open(temporary, 'wx', 0o600);
+      try { await file.writeFile(JSON.stringify(value)); await file.sync(); }
+      finally { await file.close(); }
+      await rename(temporary, location);
+      const dir = await open(ledger, 'r');
+      try { await dir.sync(); }
+      finally { await dir.close(); }
+    } finally { await rm(temporary, { force: true }); }
+  }
+  async function read<T>(id: string, type = 'json'): Promise<T> {
+    const raw = await readFile(ledgerFile(id, type), 'utf8').catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') throw new HandoffIssue('接替记录不存在或已结束', 404);
+      throw error;
+    });
+    return JSON.parse(raw) as T;
+  }
+  async function all(): Promise<Handoff[]> {
+    const names = await readdir(ledger).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const items = await Promise.all(names.filter((name) => name.endsWith('.json') && ID.safeParse(name.slice(0, -5)).success)
+      .map((name) => read<Handoff>(name.slice(0, -5))));
+    return items.sort((a, b) => b.created - a.created);
+  }
+  function setState(record: Handoff, state: Phase) {
+    record.state = state;
+    return save(record.id, 'json', record);
+  }
+  function palmRef(id: string) {
+    let target;
+    try { target = projects.getProject(id); }
+    catch { throw new HandoffIssue('掌心助理项目不存在', 404); }
+    if (target.archivedAt) throw new HandoffIssue('请先恢复归档项目再接替');
+    return { name: target.name, root: projects.projectRoot(id), workdir: target.workdir };
+  }
+  function palmRecent(project: string) {
+    return projects.listTasks(project).slice(0, 4).map((task) => task.title.slice(0, 140));
+  }
+  async function snapshot(ref: Pick<ProjectRef, 'engine' | 'id'>): Promise<Snapshot> {
+    if (ref.engine === 'antigravity') {
+      const value = await antigravity<Snapshot>(socket, { action: 'snapshot', project: ref.id });
+      return { ...value, recent: value.recent ?? [] };
+    }
+    return writes.reserve(ref.id, () => codexIdle(ref.id), async () => {
+      const target = palmRef(ref.id);
+      const manifest = await local<Manifest>(helper, { action: 'snapshot', ...target });
+      return { name: target.name, manifest, recent: palmRecent(ref.id) };
+    });
+  }
+  async function pack(ref: ProjectRef) {
+    if (ref.engine === 'antigravity') return antigravity<Package>(socket, { action: 'snapshot', project: ref.id, data: true });
+    return writes.reserve(ref.id, () => codexIdle(ref.id), async () =>
+      local<Package>(helper, { action: 'snapshot', ...palmRef(ref.id), data: true }));
+  }
+  async function review(record: Handoff) {
+    return compareHandoff(record.base, record.incoming, record.existing ? (await snapshot(record.target)).manifest : null);
+  }
+  async function apply(record: Handoff, plan: Review, data: Package) {
+    const payload = { action: 'install', id: record.id, name: record.target.name, package: data,
+      targetVersion: plan.targetVersion, gitChange: plan.gitChange,
+      changes: plan.changes.map((entry) => entry.path) };
+    if (record.target.engine === 'antigravity') {
+      return antigravity<{ chat: string }>(socket, { ...payload, project: record.target.id });
+    }
+    return writes.reserve(record.target.id, () => !record.existing || codexIdle(record.target.id), async () => {
+      const repository = Boolean(data.manifest.git);
+      const target = record.existing ? palmRef(record.target.id) : {
+        root: path.join(workspace, 'projects', record.target.id), workdir: repository ? 'repository' : undefined,
+      };
+      await local(helper, { ...payload, ...target });
+      if (!record.existing) await projects.registerHandoffProject(record.target.id, record.target.name, repository);
+      return { chat: undefined };
+    });
+  }
+  function checkEngine(value: unknown) { return ENGINE.parse(value); }
+
+  function get(endpoint: string, operation: (request: FastifyRequest) => Promise<unknown>) {
+    app.get(endpoint, async (request, reply) => run(request, reply, operation));
+  }
+  function post(endpoint: string, operation: (request: FastifyRequest) => Promise<unknown>) {
+    app.post(endpoint, async (request, reply) => run(request, reply, operation));
+  }
+  async function run(request: FastifyRequest, reply: FastifyReply, operation: (request: FastifyRequest) => Promise<unknown>) {
+    if (!requireOwner(request, reply)) return;
+    reply.header('Cache-Control', 'no-store');
+    try { return await operation(request); }
+    catch (error) {
+      if (error instanceof HandoffIssue) return reply.code(error.status).send({ error: error.message });
+      if (error instanceof z.ZodError) return reply.code(400).send({ error: '接替请求参数无效' });
+      request.log.error({ errorType: error instanceof Error ? error.name : typeof error }, '接替操作未完成');
+      return reply.code(503).send({ error: '接替暂时未完成，请刷新接替记录后重试' });
+    }
+  }
+  function id(request: FastifyRequest) { return ID.parse((request.params as { id?: string }).id); }
+
+  get('/api/handoffs', async (request) => {
+    const engine = checkEngine((request.query as { engine?: string }).engine);
+    return { items: (await all()).filter((record) => record.state !== 'draft' &&
+      (record.source.engine === engine || record.target.engine === engine)).slice(0, 40).map(visible) };
+  });
+  post('/api/handoffs/preview', async (request) => serial(async () => {
+    const body = z.object({ engine: ENGINE, project: z.string().regex(PROJECT), notes: z.string().trim().min(1).max(3000) }).parse(request.body);
+    const from = await snapshot({ engine: body.engine, id: body.project });
+    const items = await all();
+    const last = items.filter((record) => record.state === 'accepted' && relation(record, body.engine, body.project))
+      .sort((a, b) => (b.accepted ?? 0) - (a.accepted ?? 0))[0];
+    const related = last && relation(last, body.engine, body.project);
+    const other: Engine = body.engine === 'palm' ? 'antigravity' : 'palm';
+    const busy = items.find((record) => ['pending', 'applying'].includes(record.state) && relation(record, body.engine, body.project));
+    if (busy) throw new HandoffIssue('这个项目已有待接手的交接，请先完成或撤回');
+    const existing = items.find((record) => record.state === 'draft' && record.source.engine === body.engine &&
+      record.source.id === body.project && record.incoming.version === from.manifest.version && record.notes === body.notes &&
+      record.target.id === (related?.id ?? record.target.id) && record.base?.version === last?.incoming.version);
+    const newId = randomUUID();
+    const record: Handoff = existing ?? {
+      id: newId, state: 'draft', created: Date.now(),
+      source: { engine: body.engine, id: body.project, name: from.name },
+      target: related ?? { engine: other, id: other === 'palm' ? `p-${newId}` : newId.replaceAll('-', ''),
+        name: from.name },
+      existing: Boolean(related), base: last?.incoming ?? null, incoming: from.manifest, notes: body.notes, recent: from.recent,
+    };
+    const plan = await review(record);
+    if (!existing) await save(record.id, 'json', record);
+    return { record: visible(record), review: plan };
+  }));
+  post('/api/handoffs/:id/send', async (request) => serial(async () => {
+    const record = await read<Handoff>(id(request));
+    if (record.state === 'pending') return { record: visible(record) };
+    if (record.state !== 'draft') throw new HandoffIssue('这份交接已经处理');
+    const items = await all();
+    if (items.filter((item) => item.state === 'pending' || item.state === 'applying').length >= 10) {
+      throw new HandoffIssue('已有 10 份待处理交接，请先完成或撤回旧交接');
+    }
+    if (items.some((item) => (item.state === 'pending' || item.state === 'applying') &&
+        relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('这个项目已有待接手的交接');
+    if (items.some((item) => item.state === 'accepted' && (item.accepted ?? 0) >= record.created &&
+        relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('项目交接记录已更新，请重新预览');
+    const payload = await pack(record.source);
+    if (payload.manifest.version !== record.incoming.version) throw new HandoffIssue('源项目内容已变化，请重新预览');
+    await save(record.id, 'payload', payload);
+    await setState(record, 'pending');
+    return { record: visible(record) };
+  }));
+  get('/api/handoffs/:id', async (request) => {
+    const record = await read<Handoff>(id(request));
+    if (record.state === 'pending') {
+      try { return { record: visible(record), review: await review(record) }; }
+      catch (error) {
+        if (error instanceof HandoffIssue) return { record: visible(record), review: null, reviewError: error.message };
+        throw error;
+      }
+    }
+    return { record: visible(record), review: record.applied ?? null };
+  });
+  get('/api/handoffs/:id/file', async (request) => {
+    const name = z.string().min(3).max(768).parse((request.query as { path?: unknown }).path);
+    const record = await read<Handoff>(id(request));
+    if (record.state !== 'pending' && record.state !== 'applying') throw new HandoffIssue('这份交接的文件预览已结束', 404);
+    const entry = Object.hasOwn(record.incoming.files, name) && record.incoming.files[name];
+    if (!entry || entry.size > 64 * 1024) return { text: null };
+    const payload = await read<Package>(record.id, 'payload');
+    const bytes = Buffer.from(payload.files[name], 'base64');
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return { text: /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text) ? null : text };
+    } catch { return { text: null }; }
+  });
+  post('/api/handoffs/:id/accept', async (request) => serial(async () => {
+    const record = await read<Handoff>(id(request));
+    if (record.state === 'accepted') return { record: visible(record) };
+    if (record.state !== 'pending' && record.state !== 'applying') throw new HandoffIssue('当前记录无法接手');
+    const body = z.object({ engine: ENGINE, targetVersion: z.string().length(64).nullable() }).parse(request.body);
+    if (body.engine !== record.target.engine) throw new HandoffIssue('请在接收侧确认交接');
+    const plan = record.state === 'applying' && record.applied ? record.applied : await review(record);
+    if (plan.targetVersion !== body.targetVersion) throw new HandoffIssue('目标项目已变化，请重新打开差异预览');
+    if (plan.gitConflict || plan.changes.some((entry) => entry.operation === 'conflict')) {
+      throw new HandoffIssue('存在双方都修改的文件或 Git 版本冲突，请先处理冲突再接手');
+    }
+    const payload = await read<Package>(record.id, 'payload');
+    record.applied = plan;
+    await setState(record, 'applying');
+    try {
+      const result = await apply(record, plan, payload);
+      record.chat = result.chat;
+    } catch (error) {
+      if (error instanceof HandoffIssue && error.status < 500) {
+        delete record.applied;
+        await setState(record, 'pending');
+      }
+      throw error;
+    }
+    record.accepted = Date.now();
+    await setState(record, 'accepted');
+    await rm(ledgerFile(record.id, 'payload'), { force: true }).catch(() => undefined);
+    return { record: visible(record) };
+  }));
+  post('/api/handoffs/:id/cancel', async (request) => serial(async () => {
+    const record = await read<Handoff>(id(request));
+    if (record.state !== 'pending' && record.state !== 'draft' && record.state !== 'cancelled') {
+      throw new HandoffIssue('接手已开始，不能撤回');
+    }
+    await setState(record, 'cancelled');
+    await rm(ledgerFile(record.id, 'payload'), { force: true });
+    return { record: visible(record) };
+  }));
+}

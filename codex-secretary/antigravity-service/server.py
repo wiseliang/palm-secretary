@@ -20,12 +20,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
+from handoff_files import HandoffError, MAX_WIRE, TOKEN, install, receipt, snapshot
 
 ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
 WORK = Path(os.environ.get("PALM_AGY_WORK", "/var/lib/palm-antigravity-workspaces"))
 ENGINE = os.environ.get("PALM_AGY_ENGINE", "/run/palm-antigravity-engine.sock")
 WEB_SOCKET = Path(os.environ.get("PALM_AGY_WEB_SOCKET", "/run/palm-antigravity/web.sock"))
+HANDOFF_GROUP = os.environ.get("PALM_HANDOFF_GROUP")
 FILE_LIMIT = 20 * 1024 ** 2
 MIN_FREE = 4 * 1024 ** 3
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -39,6 +41,7 @@ running = None
 login = None
 engine_result = None
 db = None
+active_uploads = {}
 
 
 class PublicError(Exception):
@@ -98,7 +101,7 @@ def initialize_db():
         );
     """)
     additions = {
-        "projects": {"archived": "INTEGER NOT NULL DEFAULT 0", "model": "TEXT"},
+        "projects": {"archived": "INTEGER NOT NULL DEFAULT 0", "model": "TEXT", "workdir": "TEXT"},
         "chats": {"archived": "INTEGER NOT NULL DEFAULT 0"},
         "turns": {
             "attachments": "TEXT NOT NULL DEFAULT '[]'", "model": "TEXT",
@@ -256,14 +259,14 @@ def create_project(name):
 
 
 class Wire:
-    def __init__(self, mode):
+    def __init__(self, mode, cwd=None):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.buffer = b""
         self.next_id = 0
         try:
             self.sock.settimeout(10)
             self.sock.connect(ENGINE)
-            self.send({"mode": mode})
+            self.send({"mode": mode, **({"cwd": cwd} if cwd else {})})
         except BaseException:
             self.sock.close()
             raise
@@ -522,7 +525,10 @@ def permission(wire, state, message, session_id):
 
 
 def session_params(project_id):
-    return {"cwd": str(WORK / project_id), "mcpServers": []}
+    root = WORK / project_id
+    if project(project_id)["workdir"] == "repository":
+        root /= "repository"
+    return {"cwd": str(root), "mcpServers": []}
 
 
 def process_turn(state, record, prompt, attachments):
@@ -532,9 +538,10 @@ def process_turn(state, record, prompt, attachments):
     turn_id = state["id"]
     submitted = False
     try:
-        with Wire("acp") as wire:
+        params = session_params(record["project_id"])
+        cwd = params["cwd"] if params["cwd"].endswith("/repository") else None
+        with Wire("acp", cwd=cwd) as wire:
             capabilities = wire.acp()
-            params = session_params(record["project_id"])
             session_id = record["session_id"]
             if session_id:
                 session_support = capabilities.get("agentCapabilities", {}).get("sessionCapabilities", {})
@@ -565,8 +572,13 @@ def process_turn(state, record, prompt, attachments):
                 execute("UPDATE turns SET model=? WHERE id=?", (catalog["default"], turn_id))
             with lock:
                 engine_result = "ready"
-            note = "\n\n附件位于当前项目，请按需要读取：\n" + "\n".join(
-                f"- inbox/{item}" for item in attachments) if attachments else ""
+            private_root = WORK / record["project_id"]
+            separated = params["cwd"] != str(private_root)
+            note = (f"\n\n当前项目的附件目录为 {private_root / 'inbox'}。生成的成果请保存到 {private_root / 'outbox'}。"
+                    if separated else "")
+            if attachments:
+                note += "\n\n本轮选定的附件：\n" + "\n".join(
+                    f"- {private_root / 'inbox' / item}" if separated else f"- inbox/{item}" for item in attachments)
             request = wire.request("session/prompt", {
                 "sessionId": session_id,
                 "prompt": [{"type": "text", "text": prompt + note}],
@@ -730,13 +742,26 @@ def action(turn_id, body, cancel=False):
         return {"ok": True}
 
 
+@contextlib.contextmanager
+def upload_guard(project_id):
+    with lock:
+        writable(project_id)
+        active_uploads[project_id] = active_uploads.get(project_id, 0) + 1
+    try:
+        yield
+    finally:
+        with lock:
+            active_uploads[project_id] -= 1
+            if not active_uploads[project_id]:
+                del active_uploads[project_id]
+
+
 def save_upload(project_id, name, stream, length):
     require_space()
-    writable(project_id)
     if not name_ok(name) or length is None or length < 1 or length > FILE_LIMIT:
         raise PublicError("请选择小于 20 MiB 的文件，文件名需有效。", 413)
     temporary = ".upload-" + identifier()
-    with file_folder(project_id, "inbox") as folder:
+    with upload_guard(project_id), file_folder(project_id, "inbox") as folder:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o660, dir_fd=folder)
         try:
@@ -1072,6 +1097,74 @@ class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     request_queue_size = 32
 
 
+class HandoffHandler(Handler):
+    """Private Unix socket. The HTTPS gateway has no access to this listener."""
+
+    def route(self, mutate):
+        if not mutate or self.path != "/handoff":
+            raise PublicError("路径不存在。", 404)
+        size = self.length()
+        if not size or size > MAX_WIRE or self.headers.get_content_type() != "application/json":
+            raise PublicError("接替请求格式无效。", 400)
+        self.connection.settimeout(30)
+        body = json.loads(self.rfile.read(size))
+        project_id = body.get("project")
+        if not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id):
+            raise PublicError("项目编号无效。", 400)
+        root = WORK / project_id
+        action = body.get("action")
+        with lock:
+            if action == "receipt":
+                return self.send_json({"applied": root.is_dir() and receipt(root, body.get("id"))
+                                       and bool(query("SELECT 1 FROM projects WHERE id=?", (project_id,)))})
+            creating = action == "install" and body.get("targetVersion") is None
+            if not creating:
+                target = writable(project_id)
+                self.assert_idle(project_id)
+                workdir = target["workdir"]
+            else:
+                workdir = "repository" if body["package"]["manifest"]["git"] else None
+            try:
+                if action == "snapshot":
+                    value = snapshot(root, workdir, body.get("data") is True)
+                    if body.get("data") is not True:
+                        recent = query("""
+                            SELECT substr(t.prompt,1,140) AS title FROM turns t JOIN chats c ON c.id=t.chat_id
+                            WHERE c.project_id=? ORDER BY t.rowid DESC LIMIT 4
+                        """, (project_id,))
+                        value = {"name": target["name"], "manifest": value,
+                                 "recent": [row["title"].split("\n", 1)[0] for row in recent]}
+                    return self.send_json(value)
+                if action == "install":
+                    token = body.get("id")
+                    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+                        raise PublicError("交接编号无效。")
+                    install(root, workdir, body, group=True)
+                    name = str(body.get("name", "接手项目"))[:50]
+                    chat_id = token.replace("-", "")
+                    with db:
+                        if creating:
+                            db.execute("INSERT OR IGNORE INTO projects (id,name,created,workdir) VALUES (?,?,?,?)",
+                                       (project_id, name, now(), workdir))
+                        db.execute("INSERT OR IGNORE INTO chats (id,project_id,title,session_id,updated) VALUES (?,?,?,?,?)",
+                                   (chat_id, project_id, "项目接替", None, now()))
+                    return self.send_json({"chat": chat_id})
+            except HandoffError as error:
+                raise PublicError(str(error), 409) from None
+        raise PublicError("接替操作无效。", 400)
+
+    @staticmethod
+    def assert_idle(project_id):
+        if active_uploads.get(project_id):
+            raise PublicError("项目有文件正在上传，请等上传完成后再接替。", 409)
+        unfinished = query("""
+            SELECT 1 FROM turns JOIN chats ON turns.chat_id=chats.id WHERE chats.project_id=?
+            AND (turns.status IN ('queued','running','waiting','cancelling') OR needs_review=1) LIMIT 1
+        """, (project_id,))
+        if unfinished:
+            raise PublicError("Antigravity 项目有排队、执行中或待核对的任务，请处理后再接替。", 409)
+
+
 def main():
     import grp
 
@@ -1082,6 +1175,13 @@ def main():
         group_name = os.environ.get("PALM_AGY_WEB_GROUP", "www-data")
         os.chown(WEB_SOCKET, -1, grp.getgrnam(group_name).gr_gid)
         WEB_SOCKET.chmod(0o660)
+        if HANDOFF_GROUP:
+            internal = WEB_SOCKET.with_name("handoff.sock")
+            internal.unlink(missing_ok=True)
+            private_server = UnixHTTP(str(internal), HandoffHandler)
+            os.chown(internal, -1, grp.getgrnam(HANDOFF_GROUP).gr_gid)
+            internal.chmod(0o660)
+            threading.Thread(target=private_server.serve_forever, daemon=True).start()
         service.serve_forever()
 
 

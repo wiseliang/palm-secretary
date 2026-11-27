@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { getegid } from 'node:process';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import Fastify from 'fastify';
+import { ProjectWrites, registerHandoffRoutes } from '../dist-server/handoff-routes.js';
+import { ProjectStore } from '../dist-server/project-store.js';
+
+const appRoot = fileURLToPath(new URL('../', import.meta.url));
+const helper = path.join(appRoot, 'antigravity-service', 'handoff_files.py');
+const directory = await mkdtemp(path.join(tmpdir(), 'palm-handoff-'));
+const workspace = path.join(directory, 'palm');
+const root = path.join(directory, 'antigravity-work');
+const state = path.join(directory, 'antigravity-state');
+const socket = path.join(directory, 'web.sock');
+const privateSocket = path.join(directory, 'handoff.sock');
+const group = execFileSync('/usr/bin/getent', ['group', String(getegid())], { encoding: 'utf8' }).split(':')[0];
+await Promise.all([mkdir(workspace), mkdir(root), mkdir(state)]);
+
+let server, ag;
+let projects, writes;
+async function start() {
+  const store = new ProjectStore(workspace);
+  await store.initialize();
+  const app = Fastify();
+  const reservations = new ProjectWrites();
+  registerHandoffRoutes(app, {
+    workspace, helper, socket: privateSocket, projects: store, writes: reservations, codexIdle: () => true,
+    requireOwner: (request, reply) => {
+      if (request.headers['x-fixture'] === 'owner') return true;
+      void reply.code(401).send({ error: 'unauthorized' });
+      return false;
+    },
+  });
+  projects = store;
+  writes = reservations;
+  server = app;
+}
+
+async function api(method, endpoint, payload, status = 200, owner = true) {
+  const response = await server.inject({ method, url: '/api/handoffs' + endpoint, payload,
+    headers: owner ? { 'x-fixture': 'owner' } : {} });
+  assert.equal(response.statusCode, status, `${method} ${endpoint}: ${response.body}`);
+  return response.json();
+}
+
+async function agWeb(method, url, data) {
+  const body = data ? JSON.stringify(data) : undefined;
+  const output = execFileSync('/usr/bin/curl', ['-sS', '--fail-with-body', '--unix-socket', socket, '-X', method,
+    '-H', 'Origin: http://fixture.test', '-H', 'Content-Type: application/json',
+    ...(body ? ['--data-binary', body] : []), 'http://localhost/api/antigravity' + url]);
+  return JSON.parse(output.toString());
+}
+
+function git(cwd, ...args) {
+  return execFileSync('/usr/bin/git', ['-C', cwd, '-c', 'user.name=Handoff Fixture',
+    '-c', 'user.email=handoff@example.invalid', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+async function begin(engine, project, notes, status = 200) {
+  return api('POST', '/preview', { engine, project, notes }, status);
+}
+async function send(record) {
+  return api('POST', '/' + record.id + '/send', {});
+}
+async function detail(record) { return api('GET', '/' + record.id); }
+async function accept(record, version, status = 200) {
+  return api('POST', '/' + record.id + '/accept', { engine: record.target.engine, targetVersion: version }, status);
+}
+
+try {
+  ag = spawn('/usr/bin/python3', [path.join(appRoot, 'antigravity-service', 'server.py')], {
+    stdio: ['ignore', 'ignore', 'inherit'],
+    env: { ...process.env, STATE_DIRECTORY: state, PALM_AGY_WORK: root, PALM_AGY_WEB_SOCKET: socket,
+      PALM_AGY_WEB_GROUP: group, PALM_HANDOFF_GROUP: group, PALM_AGY_ORIGIN: 'http://fixture.test' },
+  });
+  for (let attempt = 0;; attempt++) {
+    if (await stat(privateSocket).catch(() => false)) break;
+    assert.ok(attempt < 80 && ag.exitCode === null, 'private listener did not start');
+    await setTimeout(50);
+  }
+  await start();
+  await api('GET', '?engine=palm', undefined, 401, false);
+  const source = await projects.createProject('接替讲义');
+  const palm = projects.projectRoot(source.id);
+  await writeFile(path.join(palm, 'outbox', '提纲.md'), '# 提纲\n');
+  await writeFile(path.join(palm, '页码.txt'), '旧页码');
+  await writeFile(path.join(palm, '.env'), 'fixture secret');
+  await symlink(path.join(palm, '.env'), path.join(palm, '链接'));
+  await writes.reserve(source.id, () => true, async () => assert.throws(() => writes.assertAvailable(source.id)));
+  const first = await begin('palm', source.id, '请继续补充案例。');
+  assert.equal(first.record.target.engine, 'antigravity');
+  assert.deepEqual(first.review.changes.map((item) => item.path).sort(), ['outbox/提纲.md', 'work/页码.txt']);
+  assert.equal((await begin('palm', source.id, '请继续补充案例。')).record.id, first.record.id);
+  assert.ok(first.record.omitted.includes('work/.env'));
+  assert.ok(first.record.omitted.includes('work/链接'));
+  await writeFile(path.join(palm, '页码.txt'), '新页码');
+  await api('POST', '/' + first.record.id + '/send', {}, 409);
+  const draft = await begin('palm', source.id, '请继续补充案例。');
+  await send(draft.record);
+  await send(draft.record);
+  assert.equal((await api('GET', '?engine=antigravity')).items.length, 1);
+  assert.equal((await api('GET', '/' + draft.record.id + '/file?path=' + encodeURIComponent('outbox/提纲.md'))).text, '# 提纲\n');
+  await server.close();
+  await start();
+  const offered = await detail(draft.record);
+  const taken = await accept(offered.record, offered.review.targetVersion);
+  assert.equal((await accept(offered.record, null)).record.target.id, taken.record.target.id);
+  assert.ok(taken.record.chat);
+  const agProject = path.join(root, taken.record.target.id);
+  assert.equal(await readFile(path.join(agProject, 'outbox', '提纲.md'), 'utf8'), '# 提纲\n');
+  assert.equal(await stat(path.join(agProject, '.env')).catch(() => null), null);
+  const agState = await agWeb('GET', '/state?project=' + taken.record.target.id + '&chat=' + taken.record.chat);
+  assert.equal(agState.chatId, taken.record.chat);
+  await writeFile(path.join(agProject, 'outbox', '案例.md'), '案例正文');
+  await rm(path.join(agProject, '页码.txt'));
+  await writeFile(path.join(palm, 'outbox', '独立文件.md'), '本端继续编辑');
+  const back = await begin('antigravity', taken.record.target.id, '案例已完成。');
+  assert.equal(back.record.target.id, source.id);
+  assert.deepEqual(back.review.changes.map((item) => item.operation).sort(), ['add', 'delete']);
+  await send(back.record);
+  await writeFile(path.join(palm, '页码.txt'), '掌心助理修改');
+  await accept(back.record, back.review.targetVersion, 409);
+  const conflict = await detail(back.record);
+  assert.ok(conflict.review.changes.some((item) => item.operation === 'conflict'));
+  await accept(back.record, conflict.review.targetVersion, 409);
+  assert.equal(await stat(path.join(palm, 'outbox', '案例.md')).catch(() => null), null);
+  await writeFile(path.join(palm, '页码.txt'), '新页码');
+  const resolved = await detail(back.record);
+  await accept(back.record, resolved.review.targetVersion);
+  assert.equal(await readFile(path.join(palm, 'outbox', '案例.md'), 'utf8'), '案例正文');
+  assert.equal(await readFile(path.join(palm, 'outbox', '独立文件.md'), 'utf8'), '本端继续编辑');
+  assert.equal(await readFile(path.join(palm, '.env'), 'utf8'), 'fixture secret');
+  assert.equal(await stat(path.join(palm, '页码.txt')).catch(() => null), null);
+  const reverseSource = await agWeb('POST', '/projects', { name: '独立 Antigravity 项目' });
+  await writeFile(path.join(root, reverseSource.id, 'draft.md'), '从 Antigravity 起步');
+  const reverse = await begin('antigravity', reverseSource.id, '请在掌心助理继续。');
+  await send(reverse.record);
+  await accept(reverse.record, null);
+  assert.equal(await readFile(path.join(projects.projectRoot(reverse.record.target.id), 'draft.md'), 'utf8'), '从 Antigravity 起步');
+
+  const repository = await projects.createProject('浅克隆代码项目');
+  const repoRoot = projects.projectRoot(repository.id);
+  const origin = path.join(directory, 'origin');
+  await mkdir(origin);
+  git(origin, 'init', '--initial-branch=main');
+  await writeFile(path.join(origin, 'README.md'), '基础');
+  git(origin, 'add', 'README.md');
+  git(origin, 'commit', '-m', 'base');
+  await writeFile(path.join(origin, 'README.md'), '浅克隆头');
+  git(origin, 'commit', '-am', 'shallow root');
+  git(repoRoot, 'clone', '--depth=1', 'file://' + origin, 'repository');
+  await projects.setProjectWorkdir(repository.id, 'repository');
+  const work = projects.projectWorkdir(repository.id);
+  await writeFile(path.join(work, 'README.md'), '未提交');
+  await begin('palm', repository.id, '请补充功能。', 409);
+  git(work, 'restore', 'README.md');
+  const fromGit = await begin('palm', repository.id, '请补充功能。');
+  await send(fromGit.record);
+  await accept(fromGit.record, null);
+  const gitDestination = path.join(root, fromGit.record.target.id, 'repository');
+  assert.equal(git(gitDestination, 'rev-parse', 'HEAD'), git(work, 'rev-parse', 'HEAD'));
+  assert.equal(git(gitDestination, 'rev-list', '--count', 'HEAD'), '1');
+  await writeFile(path.join(gitDestination, 'README.md'), '交回的新提交');
+  git(gitDestination, 'commit', '-am', 'finish');
+  const gitBack = await begin('antigravity', fromGit.record.target.id, '新功能已提交。');
+  await send(gitBack.record);
+  const gitReview = await detail(gitBack.record);
+  await accept(gitBack.record, gitReview.review.targetVersion);
+  assert.equal(git(work, 'rev-parse', 'HEAD'), git(gitDestination, 'rev-parse', 'HEAD'));
+  assert.equal(git(work, 'status', '--porcelain'), '');
+  assert.equal(await readFile(path.join(work, 'README.md'), 'utf8'), '交回的新提交');
+  console.log('Handoff fixture passed: both directions, restart, idempotence, cutoff, redaction, conflict, deletion, preservation, and clean shallow Git round-trip.');
+} finally {
+  if (server) await server.close();
+  if (ag && ag.exitCode === null) {
+    const stopped = once(ag, 'exit');
+    ag.kill('SIGTERM');
+    await stopped;
+  }
+  await rm(directory, { recursive: true, force: true });
+}
