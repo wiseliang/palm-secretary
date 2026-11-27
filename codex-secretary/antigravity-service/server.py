@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
-from handoff_files import HandoffError, MAX_WIRE, TOKEN, install, preview_text, receipt, restore, snapshot
+from handoff_files import HandoffError, MAX_WIRE, TOKEN, WORKSPACE_GUIDE, install, preview_text, receipt, restore, snapshot
 
 ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
@@ -272,13 +272,7 @@ def create_project(name):
     try:
         for child in ("inbox", "outbox"):
             (folder / child).mkdir(mode=0o2770)
-        (folder / "AGENTS.md").write_text(
-            "# Antigravity 项目\n\n"
-            "只处理当前项目。用户附件在 inbox/。可下载成果保存到 outbox/ 的直接子文件，"
-            "使用清晰文件名，并在回复中告知用户。纯问答无需创建文件。"
-            "不要读取、发布或修改登录凭据和服务配置。\n",
-            encoding="utf-8",
-        )
+        (folder / "AGENTS.md").write_text(WORKSPACE_GUIDE, encoding="utf-8")
         execute("INSERT INTO projects (id,name,created) VALUES (?, ?, ?)", (project_id, name.strip(), now()))
     except Exception:
         shutil.rmtree(folder)

@@ -22,6 +22,7 @@ RESERVED = {".git", ".palm", ".palm-handoff", ".codex", ".gemini", ".antigravity
 SECTIONS = {"inbox", "outbox", "work"}
 TOKEN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 HASH = re.compile(r"[0-9a-f]{40}")
+WORKSPACE_GUIDE = "# Antigravity 项目\n\n附件目录为 `inbox/`，成果目录为 `outbox/`。\n"
 
 
 class HandoffError(Exception):
@@ -476,7 +477,7 @@ def install(root, workdir, body, group=False):
                 staged.chmod(0o2770)
             for section in ("inbox", "outbox"):
                 (staged / section).mkdir(mode=0o770 if group else 0o700)
-            (staged / "AGENTS.md").write_text("# 项目工作区\n\n附件在项目的 inbox，成果保存到项目的 outbox。交接说明由用户在对话中确认。\n")
+            (staged / "AGENTS.md").write_text(WORKSPACE_GUIDE, encoding="utf-8")
         else:
             copy_local_tree(root, staged)
         cwd = directory(staged, workdir)

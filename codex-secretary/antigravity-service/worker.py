@@ -94,9 +94,13 @@ def main():
         cwd = hello.get("cwd")
         if isinstance(cwd, str) and re.fullmatch(r"/var/lib/palm-antigravity-workspaces/[0-9a-f]{32}/repository", cwd):
             os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=cwd)
+        args = [AGY, "acp", "--disable-telemetry", "--include-default-customizations=false"]
+        if os.environ.get("PALM_AGY_FULL_ACCESS") == "1":
+            args.extend(["--sandbox=false", "--dangerously-skip-permissions"])
+        else:
+            args.append("--sandbox")
         send({"ok": True})
-        os.execv(AGY, [AGY, "acp", "--sandbox", "--disable-telemetry",
-                       "--include-default-customizations=false"])
+        os.execv(AGY, args)
     if hello.get("mode") == "login":
         google_login()
     if hello.get("mode") == "usage":

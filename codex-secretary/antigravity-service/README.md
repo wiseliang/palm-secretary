@@ -10,6 +10,8 @@ React 页面在 app/antigravity 中。Python 网页服务通过受保护的 Unix
 - 服务启动对现有 SQLite 做添加字段迁移。升级前先在服务空闲时备份数据库。工作文件目录和账户配置由部署端维护。
 - 在本目录运行 python3 tests/smoke.py 和 python3 tests/usage.py。测试使用模拟 ACP 和临时目录。
 
+如需部署者明确授权的服务器管理模式，可将 `deploy/full-access.conf.example` 作为 `antigravity-engine@.service` 的 drop-in，配合为 `antigravity` 账号单独配置的 sudoers 规则。CLI 设置中的 `enableTerminalSandbox` 设置为 `false`。变更后执行 `systemctl daemon-reload`，后续连接会使用新权限。未设置 `PALM_AGY_FULL_ACCESS=1` 时，worker 启动时强制开启终端沙箱。
+
 ## 双向项目接替
 
 掌心助理 API 管理确认记录和暂存快照。Antigravity 只通过独立的 `handoff.sock` 交换文件。创建专用组 `palm-handoff`，给 `palm-secretary-api.service` 和 `palm-antigravity.service` 加 `SupplementaryGroups=palm-handoff`，并给 Antigravity 网页服务加 `Environment=PALM_HANDOFF_GROUP=palm-handoff`。这个套接字的权限是 `0660`。HTTPS 网关继续使用原有 `web.sock`。掌心助理默认从同一发布目录运行 `antigravity-service/handoff_files.py`，也可通过 `PALM_HANDOFF_HELPER` 和 `PALM_HANDOFF_SOCKET` 指定部署位置。

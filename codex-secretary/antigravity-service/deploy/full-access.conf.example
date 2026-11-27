@@ -1,0 +1,6 @@
+[Service]
+Environment=PALM_AGY_FULL_ACCESS=1
+NoNewPrivileges=no
+ProtectSystem=no
+PrivateTmp=no
+ReadWritePaths=
