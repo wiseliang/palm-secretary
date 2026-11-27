@@ -1,0 +1,14 @@
+[Unit]
+Description=Palm Antigravity private execution socket
+
+[Socket]
+ListenStream=/run/palm-antigravity-engine.sock
+SocketUser=palm-antigravity
+SocketGroup=palm-antigravity
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

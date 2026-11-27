@@ -1,0 +1,22 @@
+[Unit]
+Description=Palm Antigravity CLI connection %I
+
+[Service]
+User=antigravity
+Group=antigravity
+SupplementaryGroups=palm-antigravity-workspace
+WorkingDirectory=/home/antigravity
+EnvironmentFile=/etc/palm-antigravity/engine.env
+Environment=PYTHONPATH=/opt/palm-antigravity/lib
+UnsetEnvironment=GEMINI_API_KEY GOOGLE_API_KEY AGY_ADC_AUTH
+ExecStart=/usr/bin/python3 /opt/palm-antigravity/app/worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0007
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/antigravity /var/lib/palm-antigravity-workspaces
+RuntimeMaxSec=75min
+TimeoutStopSec=12s

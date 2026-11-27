@@ -1,0 +1,27 @@
+[Unit]
+Description=Palm Antigravity web companion
+Requires=antigravity-engine.socket
+After=antigravity-engine.socket
+
+[Service]
+User=palm-antigravity
+Group=palm-antigravity
+SupplementaryGroups=palm-antigravity-workspace www-data
+WorkingDirectory=/opt/palm-antigravity/app
+EnvironmentFile=-/etc/palm-antigravity/web.env
+ExecStart=/usr/bin/python3 /opt/palm-antigravity/app/server.py
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=palm-antigravity
+RuntimeDirectoryMode=0755
+StateDirectory=palm-antigravity
+StateDirectoryMode=0700
+UMask=0007
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/palm-antigravity-workspaces
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1075 @@
+"""Same-origin browser companion. Nginx validates the existing Palm session."""
+import contextlib
+import errno
+import json
+import logging
+import os
+import re
+import secrets
+import select
+import shutil
+import socket
+import socketserver
+import sqlite3
+import stat
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
+
+ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
+STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
+WORK = Path(os.environ.get("PALM_AGY_WORK", "/var/lib/palm-antigravity-workspaces"))
+ENGINE = os.environ.get("PALM_AGY_ENGINE", "/run/palm-antigravity-engine.sock")
+WEB_SOCKET = Path(os.environ.get("PALM_AGY_WEB_SOCKET", "/run/palm-antigravity/web.sock"))
+FILE_LIMIT = 20 * 1024 ** 2
+MIN_FREE = 4 * 1024 ** 3
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+log = logging.getLogger("palm-antigravity")
+
+lock = threading.RLock()
+running = None
+login = None
+engine_result = None
+db = None
+
+
+class PublicError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+class RpcError(RuntimeError):
+    pass
+
+
+def now():
+    return int(time.time())
+
+
+def identifier():
+    return uuid.uuid4().hex
+
+
+def query(sql, args=()):
+    with lock:
+        return [dict(row) for row in db.execute(sql, args).fetchall()]
+
+
+def execute(sql, args=()):
+    with lock, db:
+        db.execute(sql, args)
+
+
+def found(sql, args, message):
+    rows = query(sql, args)
+    if not rows:
+        raise PublicError(message, 404)
+    return rows[0]
+
+
+def initialize_db():
+    global db
+    db = sqlite3.connect(STATE / "app.sqlite3", check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chats (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+            title TEXT NOT NULL, session_id TEXT, updated INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS turns (
+            id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
+            prompt TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL, details TEXT, created INTEGER NOT NULL,
+            attachments TEXT NOT NULL DEFAULT '[]'
+        );
+    """)
+    additions = {
+        "projects": {"archived": "INTEGER NOT NULL DEFAULT 0", "model": "TEXT"},
+        "chats": {"archived": "INTEGER NOT NULL DEFAULT 0"},
+        "turns": {
+            "attachments": "TEXT NOT NULL DEFAULT '[]'", "model": "TEXT",
+            "started": "INTEGER", "finished": "INTEGER", "output_before": "TEXT",
+            "results": "TEXT NOT NULL DEFAULT '[]'", "needs_review": "INTEGER NOT NULL DEFAULT 0",
+        },
+    }
+    with db:
+        for table, fields in additions.items():
+            present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+            for field, declaration in fields.items():
+                if field not in present:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {field} {declaration}")
+        db.execute("""
+            UPDATE turns SET status='interrupted', needs_review=1, finished=?,
+                details='服务重启，请先核对已有成果。'
+            WHERE status IN ('running','waiting','cancelling')
+        """, (now(),))
+        db.execute("CREATE INDEX IF NOT EXISTS turn_chat ON turns(chat_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS chat_project ON chats(project_id)")
+
+
+def project(project_id):
+    if not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id):
+        raise PublicError("项目不存在。", 404)
+    return found("SELECT * FROM projects WHERE id=?", (project_id,), "项目不存在。")
+
+
+def chat(chat_id):
+    if not isinstance(chat_id, str) or not re.fullmatch(r"[0-9a-f]{32}", chat_id):
+        raise PublicError("对话不存在。", 404)
+    return found("SELECT * FROM chats WHERE id=?", (chat_id,), "对话不存在。")
+
+
+def writable(project_id, chat_id=None):
+    target = project(project_id)
+    if target["archived"] or (chat_id is not None and chat(chat_id)["archived"]):
+        raise PublicError("项目或对话已归档，请先恢复。", 409)
+    return target
+
+
+def update_entity(kind, body):
+    is_project = kind == "project"
+    table, label = ("projects", "name") if is_project else ("chats", "title")
+    with lock:
+        record = (project if is_project else chat)(body.get("id"))
+        if not is_project and project(record["project_id"])["archived"]:
+            raise PublicError("请先恢复所属项目。", 409)
+        values = {}
+        if label in body:
+            name = body[label]
+            if not isinstance(name, str) or not 0 < len(name.strip()) <= (50 if is_project else 80):
+                raise PublicError("名称长度无效。")
+            values[label] = name.strip()
+        if "archived" in body:
+            if not isinstance(body["archived"], bool):
+                raise PublicError("归档状态无效。")
+            if body["archived"]:
+                owner = "chats.project_id" if is_project else "chats.id"
+                active = running and query(
+                    f"SELECT 1 FROM turns JOIN chats ON chats.id=turns.chat_id WHERE {owner}=? AND turns.id=?",
+                    (record["id"], running["id"]),
+                )
+                unfinished = query(
+                    f"""SELECT 1 FROM turns JOIN chats ON chats.id=turns.chat_id
+                    WHERE {owner}=? AND (turns.status='queued' OR turns.needs_review=1) LIMIT 1""",
+                    (record["id"],),
+                )
+                if active or unfinished:
+                    raise PublicError("请先结束、取消或核对该范围的任务。", 409)
+            values["archived"] = int(body["archived"])
+        if not values:
+            raise PublicError("没有需要修改的字段。")
+        fields = ",".join(f"{key}=?" for key in values)
+        execute(f"UPDATE {table} SET {fields} WHERE id=?", (*values.values(), record["id"]))
+        return {"ok": True}
+
+
+def name_ok(name):
+    return (isinstance(name, str) and 0 < len(name.encode("utf-8")) <= 220
+            and name not in (".", "..") and not name.startswith(".")
+            and not any(c in name for c in "/\\")
+            and all(ord(c) >= 32 and ord(c) != 127 for c in name))
+
+
+@contextlib.contextmanager
+def file_folder(project_id, kind):
+    project(project_id)
+    if kind not in ("inbox", "outbox"):
+        raise PublicError("文件目录无效。")
+    root_fd = os.open(WORK, DIR_FLAGS)
+    try:
+        project_fd = os.open(project_id, DIR_FLAGS, dir_fd=root_fd)
+        try:
+            fd = os.open(kind, DIR_FLAGS, dir_fd=project_fd)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+        finally:
+            os.close(project_fd)
+    finally:
+        os.close(root_fd)
+
+
+def file_list(project_id, kind, fingerprint=False):
+    with file_folder(project_id, kind) as fd:
+        files = []
+        for name in os.listdir(fd):
+            if not name_ok(name):
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                row = {"name": name, "size": info.st_size}
+                if fingerprint:
+                    row["stamp"] = f"{info.st_size}:{info.st_mtime_ns}:{info.st_ino}"
+                files.append(row)
+        return sorted(files, key=lambda item: item["name"])
+
+
+def require_space():
+    if shutil.disk_usage(WORK).free < MIN_FREE:
+        raise PublicError("磁盘剩余不足 4 GiB，已暂停新任务和上传。", 507)
+
+
+def create_project(name):
+    require_space()
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 50:
+        raise PublicError("请输入 1 到 50 个字符的项目名称。")
+    project_id = identifier()
+    folder = WORK / project_id
+    folder.mkdir(mode=0o2770)
+    try:
+        for child in ("inbox", "outbox"):
+            (folder / child).mkdir(mode=0o2770)
+        (folder / "AGENTS.md").write_text(
+            "# Antigravity 项目\n\n"
+            "只处理当前项目。用户附件在 inbox/。可下载成果保存到 outbox/ 的直接子文件，"
+            "使用清晰文件名，并在回复中告知用户。纯问答无需创建文件。"
+            "不要读取、发布或修改登录凭据和服务配置。\n",
+            encoding="utf-8",
+        )
+        execute("INSERT INTO projects (id,name,created) VALUES (?, ?, ?)", (project_id, name.strip(), now()))
+    except Exception:
+        shutil.rmtree(folder)
+        raise
+    return project(project_id)
+
+
+class Wire:
+    def __init__(self, mode):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.buffer = b""
+        self.next_id = 0
+        try:
+            self.sock.settimeout(10)
+            self.sock.connect(ENGINE)
+            self.send({"mode": mode})
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, value):
+        self.sock.sendall((json.dumps(value, ensure_ascii=False) + "\n").encode())
+
+    def receive(self, timeout=1):
+        until = time.monotonic() + timeout
+        while b"\n" not in self.buffer:
+            left = until - time.monotonic()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise TimeoutError()
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("Antigravity 执行进程已断开。")
+            self.buffer += chunk
+            if len(self.buffer) > 4 * 1024 ** 2:
+                raise ConnectionError("Antigravity 响应超出大小限制。")
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        value = json.loads(line)
+        if not isinstance(value, dict):
+            raise ConnectionError("Antigravity 响应格式无效。")
+        return value
+
+    def request(self, method, params):
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        return self.next_id
+
+    def notify(self, method, params):
+        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def respond(self, rpc_id, value):
+        self.send({"jsonrpc": "2.0", "id": rpc_id, "result": value})
+
+    def reject(self, rpc_id):
+        self.send({"jsonrpc": "2.0", "id": rpc_id,
+                   "error": {"code": -32601, "message": "Client method unavailable"}})
+
+    def call(self, method, params, timeout=25):
+        rpc_id = self.request(method, params)
+        expires = time.monotonic() + timeout
+        while time.monotonic() < expires:
+            message = self.receive(max(0.05, expires - time.monotonic()))
+            if "method" in message:
+                if "id" in message:
+                    self.reject(message["id"])
+            elif message.get("id") == rpc_id:
+                return self.result(message)
+        raise TimeoutError()
+
+    @staticmethod
+    def result(message):
+        if "error" in message:
+            raise RpcError(str(message["error"].get("message", "Antigravity 请求失败。")))
+        return message.get("result") or {}
+
+    def acp(self):
+        if not self.receive(10).get("ok"):
+            raise ConnectionError("Antigravity 执行服务未启动。")
+        return self.call("initialize", {
+            "protocolVersion": 1, "clientCapabilities": {},
+            "clientInfo": {"name": "palm-antigravity", "version": "1.0.0"},
+        })
+
+
+def auth_required(error):
+    return any(text in str(error).lower() for text in (
+        "authentication required", "not authenticated", "sign in", "unauthenticated",
+    ))
+
+
+def probe():
+    global engine_result
+    with lock:
+        if running:
+            return engine_result or "unknown"
+        if login:
+            return "authorizing"
+        with Wire("acp") as wire:
+            wire.acp()
+            try:
+                result = wire.call("session/new", {"cwd": "/home/antigravity/workspaces", "mcpServers": []})
+                if result.get("sessionId"):
+                    try:
+                        wire.call("session/close", {"sessionId": result["sessionId"]}, timeout=4)
+                    except (RpcError, OSError):
+                        pass
+                engine_result = "ready"
+            except RpcError as error:
+                if not auth_required(error):
+                    raise
+                engine_result = "authorization_required"
+        if engine_result == "ready":
+            start_next_queued()
+        return engine_result
+
+
+def release_login(token):
+    global login
+    with lock:
+        if login and login["token"] == token:
+            login["wire"].close()
+            login = None
+
+
+def begin_login():
+    global login, engine_result
+    with lock:
+        if running:
+            raise PublicError("请在任务结束后再授权。", 409)
+        if login:
+            return {"url": login["url"], "token": login["token"]}
+        wire = Wire("login")
+        try:
+            result = wire.receive(35)
+            if result.get("already"):
+                wire.close()
+                engine_result = "ready"
+                return {"already": True}
+            url = urlsplit(result.get("url", ""))
+            if url.scheme != "https" or url.netloc != "accounts.google.com":
+                raise PublicError(result.get("error", "暂时无法生成 Google 授权链接。"), 502)
+        except BaseException:
+            wire.close()
+            raise
+        token = secrets.token_urlsafe(32)
+        login = {"wire": wire, "token": token, "url": url.geturl(), "used": False}
+        timer = threading.Timer(600, release_login, args=(token,))
+        timer.daemon = True
+        timer.start()
+        return {"url": login["url"], "token": token}
+
+
+def finish_login(token, code):
+    global engine_result
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9._~/-]{4,1000}", code):
+        raise PublicError("请粘贴 Google 页面显示的授权码。")
+    with lock:
+        if not login or not isinstance(token, str) or not secrets.compare_digest(token, login["token"]):
+            raise PublicError("授权链接已过期，请重新开始。", 409)
+        if login["used"]:
+            raise PublicError("正在核对授权，请稍候。", 409)
+        login["used"] = True
+        wire = login["wire"]
+    try:
+        wire.send({"code": code})
+        result = wire.receive(105)
+        if not result.get("ok"):
+            raise PublicError("Google 授权未完成，请重新生成链接后再试。", 502)
+        invalidate()
+        with lock:
+            engine_result = "ready"
+        return {"ok": True}
+    finally:
+        release_login(token)
+        with lock:
+            if engine_result == "ready":
+                start_next_queued()
+
+
+TERMINAL = {"cancelled", "completed", "failed", "interrupted", "stopped"}
+
+
+def output_snapshot(project_id):
+    try:
+        return {item["name"]: item["stamp"] for item in file_list(project_id, "outbox", fingerprint=True)}
+    except OSError:
+        return None
+
+
+def capture_results(turn_id, project_id):
+    baseline = found("SELECT output_before FROM turns WHERE id=?", (turn_id,), "任务不存在。")["output_before"]
+    current = output_snapshot(project_id)
+    if baseline is None or current is None:
+        return None
+    before = json.loads(baseline)
+    names = sorted(name for name, stamp in current.items() if before.get(name) != stamp)
+    execute("UPDATE turns SET results=? WHERE id=?", (json.dumps(names, ensure_ascii=False), turn_id))
+    return names
+
+
+def update_turn(turn_id, status, details=None):
+    if status in TERMINAL:
+        execute("UPDATE turns SET status=?, details=?, finished=?, needs_review=? WHERE id=?",
+                (status, details, now(), int(status == "interrupted"), turn_id))
+    else:
+        execute("UPDATE turns SET status=?, details=? WHERE id=?", (status, details, turn_id))
+
+
+def review_turn(body):
+    turn_id = body.get("id")
+    if not isinstance(turn_id, str):
+        raise PublicError("任务不存在。", 404)
+    with lock:
+        record = found("""
+            SELECT turns.*, chats.project_id FROM turns JOIN chats ON chats.id=turns.chat_id WHERE turns.id=?
+        """, (turn_id,), "任务不存在。")
+        if record["status"] not in TERMINAL or running and running["id"] == turn_id:
+            raise PublicError("请等任务结束。", 409)
+        results = capture_results(turn_id, record["project_id"]) if record["needs_review"] else json.loads(record["results"])
+        if body.get("confirmed") is True and record["needs_review"]:
+            execute("UPDATE turns SET needs_review=0 WHERE id=?", (turn_id,))
+            start_next_queued()
+        return {"results": results, "status": record["status"], "needsReview": bool(record["needs_review"] and body.get("confirmed") is not True)}
+
+
+def permission(wire, state, message, session_id):
+    data = message.get("params", {})
+    if data.get("sessionId") != session_id:
+        wire.respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+        return
+    request_id = identifier()
+    tool = data.get("toolCall") or {}
+    options = [
+        {"id": entry["optionId"], "label": entry.get("name", ""), "kind": entry.get("kind", "")}
+        for entry in data.get("options", [])
+        if entry.get("kind") in ("allow_once", "reject_once") and entry.get("optionId")
+    ]
+    if not options:
+        wire.respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+        return
+    details = str(tool.get("title") or tool.get("kind") or "工具操作")[:300]
+    raw = tool.get("rawInput")
+    if isinstance(raw, dict):
+        args = "\n".join(f"{key}: {raw[key]}"[:600] for key in
+                         ("command", "cmd", "path", "filePath", "url", "description")
+                         if isinstance(raw.get(key), str))
+        if args:
+            details += "\n" + args
+    decision = {"id": request_id, "options": options, "title": details, "choice": None}
+    with lock:
+        state["permission"] = decision
+        update_turn(state["id"], "waiting", "等待你的审批。")
+    until = time.monotonic() + 900
+    while time.monotonic() < until and not state["cancel"].is_set() and not decision["choice"]:
+        state["wake"].wait(0.4)
+        state["wake"].clear()
+    with lock:
+        state["permission"] = None
+        cancelled = state["cancel"].is_set()
+        outcome = ({"outcome": "selected", "optionId": decision["choice"]}
+                   if decision["choice"] and not cancelled else {"outcome": "cancelled"})
+        wire.respond(message["id"], {"outcome": outcome})
+        update_turn(state["id"], "cancelling" if cancelled else "running")
+
+
+def session_params(project_id):
+    return {"cwd": str(WORK / project_id), "mcpServers": []}
+
+
+def process_turn(state, record, prompt, attachments):
+    global running, engine_result
+    buffered = ""
+    last_flush = 0.0
+    turn_id = state["id"]
+    submitted = False
+    try:
+        with Wire("acp") as wire:
+            capabilities = wire.acp()
+            params = session_params(record["project_id"])
+            session_id = record["session_id"]
+            if session_id:
+                session_support = capabilities.get("agentCapabilities", {}).get("sessionCapabilities", {})
+                if "resume" not in session_support:
+                    raise PublicError("当前 Antigravity 版本无法恢复已有对话，请新建对话。", 409)
+                session = wire.call("session/resume", {**params, "sessionId": session_id}, timeout=45)
+            else:
+                session = wire.call("session/new", params, timeout=45)
+                session_id = session.get("sessionId")
+                if not session_id:
+                    raise RpcError("无法创建 Antigravity 会话。")
+                execute("UPDATE chats SET session_id=? WHERE id=?", (session_id, record["id"]))
+            if state["cancel"].is_set():
+                update_turn(turn_id, "cancelled")
+                return
+            catalog = catalog_from_session(session)
+            selected_model = state["model"]
+            if selected_model:
+                item = next((entry for entry in catalog["models"] if entry["id"] == selected_model), None)
+                if not item:
+                    raise PublicError("此模型当前不可用，请到模型面板重新选择。", 409)
+                if selected_model != catalog["default"]:
+                    try:
+                        apply_model(wire, session_id, session, item)
+                    except (ValueError, RpcError) as error:
+                        raise PublicError("Google 暂未确认模型或强度切换，请刷新模型列表后再试。", 409) from error
+            elif catalog["default"]:
+                execute("UPDATE turns SET model=? WHERE id=?", (catalog["default"], turn_id))
+            with lock:
+                engine_result = "ready"
+            note = "\n\n附件位于当前项目，请按需要读取：\n" + "\n".join(
+                f"- inbox/{item}" for item in attachments) if attachments else ""
+            request = wire.request("session/prompt", {
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": prompt + note}],
+            })
+            submitted = True
+            cancel_at = None
+            deadline = time.monotonic() + 3600
+            while time.monotonic() < deadline:
+                if state["cancel"].is_set() and cancel_at is None:
+                    wire.notify("session/cancel", {"sessionId": session_id})
+                    cancel_at = time.monotonic()
+                if cancel_at and time.monotonic() - cancel_at > 15:
+                    update_turn(turn_id, "interrupted", "执行进程未确认取消，已断开连接。请检查已生成的文件。")
+                    return
+                try:
+                    message = wire.receive(0.8)
+                except TimeoutError:
+                    message = {}
+                method = message.get("method")
+                data = message.get("params", {})
+                if method == "session/request_permission":
+                    permission(wire, state, message, session_id)
+                elif method == "session/update" and data.get("sessionId") == session_id:
+                    update = data.get("update") or {}
+                    kind = update.get("sessionUpdate")
+                    if kind == "agent_message_chunk":
+                        content = update.get("content") or {}
+                        if content.get("type") == "text":
+                            buffered += str(content.get("text", ""))
+                    elif kind in ("tool_call", "tool_call_update") and update.get("title"):
+                        update_turn(turn_id, "cancelling" if cancel_at else "running", str(update["title"])[:300])
+                elif method and "id" in message:
+                    wire.reject(message["id"])
+                finished = not method and message.get("id") == request
+                if buffered and (finished or time.monotonic() - last_flush > 0.25):
+                    execute("UPDATE turns SET reply=substr(reply || ?, 1, 300000) WHERE id=?", (buffered, turn_id))
+                    buffered = ""
+                    last_flush = time.monotonic()
+                if finished:
+                    reason = wire.result(message).get("stopReason", "")
+                    if reason == "cancelled":
+                        update_turn(turn_id, "cancelled")
+                    elif reason == "end_turn":
+                        update_turn(turn_id, "completed")
+                    else:
+                        update_turn(turn_id, "stopped", "Antigravity 已结束这一轮：" + str(reason or "未提供原因"))
+                    return
+            update_turn(turn_id, "interrupted", "本轮运行超时，请检查已有结果。")
+    except (OSError, ValueError, RpcError, PublicError) as error:
+        if auth_required(error):
+            with lock:
+                engine_result = "authorization_required"
+            detail = "请先完成 Google 账号授权，再发送任务。"
+        elif isinstance(error, PublicError):
+            detail = str(error)
+        else:
+            log.warning("ACP turn failed (%s)", type(error).__name__)
+            detail = "Antigravity 请求未完成。请检查账号和 Mihomo 后重试。"
+        uncertain = submitted and isinstance(error, (OSError, ValueError))
+        update_turn(turn_id, "interrupted" if uncertain else "failed",
+                    "连接中断，执行结果待核对。" if uncertain else detail)
+    finally:
+        try:
+            if buffered:
+                execute("UPDATE turns SET reply=substr(reply || ?, 1, 300000) WHERE id=?", (buffered, turn_id))
+        finally:
+            with lock:
+                try:
+                    capture_results(turn_id, record["project_id"])
+                finally:
+                    running = None
+                    start_next_queued()
+
+
+def start_next_queued():
+    global running
+    if running or login or engine_result == "authorization_required":
+        return
+    queued = query("""
+        SELECT t.id,t.chat_id,t.prompt,t.attachments,t.model FROM turns t
+        JOIN chats c ON c.id=t.chat_id JOIN projects p ON p.id=c.project_id
+        WHERE t.status='queued' AND c.archived=0 AND p.archived=0 AND NOT EXISTS (
+            SELECT 1 FROM turns blocked JOIN chats bc ON bc.id=blocked.chat_id
+            WHERE bc.project_id=p.id AND blocked.needs_review=1
+        ) ORDER BY t.rowid LIMIT 1
+    """)
+    if not queued:
+        return
+    turn = queued[0]
+    record = chat(turn["chat_id"])
+    baseline = output_snapshot(record["project_id"])
+    execute("UPDATE turns SET status='running', started=?, output_before=? WHERE id=?",
+            (now(), None if baseline is None else json.dumps(baseline, ensure_ascii=False), turn["id"]))
+    running = {"id": turn["id"], "model": turn["model"], "chat": turn["chat_id"], "permission": None,
+               "cancel": threading.Event(), "wake": threading.Event()}
+    threading.Thread(target=process_turn, daemon=True,
+                     args=(running, record, turn["prompt"], json.loads(turn["attachments"]))).start()
+
+
+def start_turn(chat_id, body):
+    prompt = body.get("text", "")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 50000:
+        raise PublicError("请输入 1 到 50000 个字符的任务内容。")
+    attachments = body.get("attachments", [])
+    if not isinstance(attachments, list) or len(attachments) > 20 or any(not name_ok(x) for x in attachments):
+        raise PublicError("附件选择无效。")
+    request_id = body.get("requestId", "")
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise PublicError("任务编号无效。")
+    require_space()
+    with lock:
+        record = chat(chat_id)
+        previous = query("SELECT chat_id FROM turns WHERE id=?", (request_id,))
+        if previous:
+            if previous[0]["chat_id"] != chat_id:
+                raise PublicError("任务编号冲突。", 409)
+            return {"id": request_id}
+        if login or engine_result == "authorization_required":
+            raise PublicError("请先授权 Google 账号。", 409)
+        if query("SELECT count(*) AS size FROM turns WHERE status='queued'")[0]["size"] >= 20:
+            raise PublicError("任务队列已满，请等待已有任务完成。", 409)
+        target = writable(record["project_id"], chat_id)
+        names = {item["name"] for item in file_list(record["project_id"], "inbox")}
+        if not set(attachments) <= names:
+            raise PublicError("有附件已不存在。")
+        with db:
+            db.execute("INSERT INTO turns (id, chat_id, prompt, status, created, attachments, model) VALUES (?,?,?,?,?,?,?)",
+                       (request_id, chat_id, prompt, "queued", now(), json.dumps(attachments, ensure_ascii=False), target["model"]))
+            db.execute("UPDATE chats SET updated=? WHERE id=?", (now(), chat_id))
+        start_next_queued()
+        return {"id": request_id}
+
+
+def action(turn_id, body, cancel=False):
+    if not isinstance(turn_id, str) or not re.fullmatch(r"[0-9a-f]{32}", turn_id):
+        raise PublicError("任务不存在。", 404)
+    with lock:
+        if not running or running["id"] != turn_id:
+            if cancel and query("SELECT id FROM turns WHERE id=? AND status='queued'", (turn_id,)):
+                update_turn(turn_id, "cancelled")
+                return {"ok": True}
+            raise PublicError("任务已结束，请刷新查看。", 409)
+        if cancel:
+            running["cancel"].set()
+            update_turn(turn_id, "cancelling")
+        else:
+            pending = running["permission"]
+            if (not pending or pending["id"] != body.get("permission")
+                    or pending["choice"] or running["cancel"].is_set()
+                    or body.get("option") not in {opt["id"] for opt in pending["options"]}):
+                raise PublicError("审批已处理或已失效。", 409)
+            pending["choice"] = body["option"]
+        running["wake"].set()
+        return {"ok": True}
+
+
+def save_upload(project_id, name, stream, length):
+    require_space()
+    writable(project_id)
+    if not name_ok(name) or length is None or length < 1 or length > FILE_LIMIT:
+        raise PublicError("请选择小于 20 MiB 的文件，文件名需有效。", 413)
+    temporary = ".upload-" + identifier()
+    with file_folder(project_id, "inbox") as folder:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o660, dir_fd=folder)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                remaining = length
+                while remaining:
+                    chunk = stream.read(min(remaining, 65536))
+                    if not chunk:
+                        raise PublicError("文件上传中断。")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            try:
+                with lock:
+                    writable(project_id)
+                    os.link(temporary, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+            except FileExistsError:
+                raise PublicError("已有同名附件，请改名后上传。", 409) from None
+        finally:
+            os.unlink(temporary, dir_fd=folder)
+    return {"name": name, "size": length}
+
+
+def set_model(body):
+    target = project(body.get("project"))
+    selection = body.get("model")
+    if selection is not None and not isinstance(selection, str):
+        raise PublicError("模型参数无效。")
+    try:
+        catalog = model_catalog(Wire)
+    except RpcError as error:
+        if auth_required(error):
+            raise PublicError("请先连接 Google 账号。", 409) from None
+        raise
+    selection = selection or catalog["default"]
+    if not selection or selection not in {entry["id"] for entry in catalog["models"]}:
+        raise PublicError("模型暂不可用，请刷新列表后再选择。", 409)
+    with lock:
+        writable(target["id"])
+        execute("UPDATE projects SET model=? WHERE id=?", (selection, target["id"]))
+    return {"model": selection}
+
+
+def task_history(project_id, before):
+    project(project_id)
+    try:
+        row_before = 2**63-1 if before is None else int(before)
+        if not 0 < row_before < 2**63:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise PublicError("任务游标无效。") from None
+    rows = query("""
+        SELECT t.rowid AS cursor,t.id,t.chat_id,c.title AS chat_title,
+            substr(t.prompt,1,240) AS title,t.status,t.details,t.created,t.started,t.finished,
+            t.model,t.results,t.needs_review FROM turns t JOIN chats c ON c.id=t.chat_id
+        WHERE c.project_id=? AND t.rowid<? ORDER BY t.rowid DESC LIMIT 41
+    """, (project_id, row_before))
+    items = rows[:40]
+    for item in items:
+        item["results"] = json.loads(item["results"])
+    return {"tasks": items, "next": items[-1]["cursor"] if len(rows)>40 else None}
+
+
+def search(project_id, keyword):
+    project(project_id)
+    if not isinstance(keyword, str) or not 1 <= len(keyword.strip()) <= 100:
+        return {"results": []}
+    needle = keyword.strip()
+    hits = query("""
+        SELECT c.id AS chat_id, c.title, t.id AS turn_id, substr(t.prompt,1,180) AS prompt,
+         CASE WHEN instr(lower(t.reply),lower(?))>0
+           THEN substr(t.reply,max(1,instr(lower(t.reply),lower(?))-30),180) ELSE '' END AS excerpt
+        FROM chats c LEFT JOIN turns t ON c.id=t.chat_id
+        WHERE c.project_id=? AND
+          (instr(lower(c.title),lower(?))>0 OR instr(lower(t.prompt),lower(?))>0 OR instr(lower(t.reply),lower(?))>0)
+        ORDER BY coalesce(t.created,c.updated) DESC LIMIT 30
+    """, (needle, needle, project_id, needle, needle, needle))
+    return {"results": hits}
+
+
+def export_chat(chat_id):
+    record = chat(chat_id)
+    parts = ["# " + record["title"], ""]
+    turns = query("SELECT prompt,reply FROM turns WHERE chat_id=? ORDER BY rowid", (record["id"],))
+    for turn in turns:
+        parts.extend(["## 我", "", turn["prompt"], "", "## Antigravity", "", turn["reply"], ""])
+    return record["title"], "\n".join(parts).encode("utf-8")
+
+
+PREVIEW_TYPES = {
+    ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8", ".json": "text/plain; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8", ".yaml": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8", ".pdf": "application/pdf",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp",
+}
+
+
+def delete_file(body):
+    project_id, kind, name = body.get("project"), body.get("kind"), body.get("name")
+    if not name_ok(name):
+        raise PublicError("文件名无效。")
+    with lock:
+        writable(project_id)
+        if query("""
+            SELECT 1 FROM turns t JOIN chats c ON c.id=t.chat_id WHERE c.project_id=?
+            AND (t.status IN ('running','waiting','cancelling','queued') OR t.needs_review=1) LIMIT 1
+        """, (project_id,)):
+            raise PublicError("项目有进行中、排队或待核对任务，暂不能删除文件。", 409)
+        with file_folder(project_id, kind) as directory:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PublicError("文件不存在。", 404)
+            os.unlink(name, dir_fd=directory)
+    return {"ok": True}
+
+
+def state_view(project_id, chat_id, turn_id=None):
+    with lock:
+        projects = query("SELECT * FROM projects ORDER BY archived,created DESC,id")
+        project_ids = {entry["id"] for entry in projects}
+        if project_id not in project_ids:
+            project_id = next((row["id"] for row in projects if not row["archived"]), None)
+        chats = query("SELECT id,title,updated,archived FROM chats WHERE project_id=? ORDER BY archived,updated DESC,id",
+                      (project_id,)) if project_id else []
+        if chat_id not in {entry["id"] for entry in chats}:
+            chat_id = next((row["id"] for row in chats if not row["archived"]), None)
+        anchor = query("SELECT rowid AS cursor FROM turns WHERE chat_id=? AND id=?", (chat_id, turn_id)) if turn_id and chat_id else []
+        turns = query("""
+            SELECT id,prompt,reply,status,details,created,model,needs_review FROM turns
+            WHERE chat_id=? AND rowid<=? ORDER BY rowid DESC LIMIT 100
+        """, (chat_id, anchor[0]["cursor"] if anchor else 2**63-1))[::-1] if chat_id else []
+        review_count = query("""
+            SELECT count(*) AS total FROM turns t JOIN chats c ON t.chat_id=c.id
+            WHERE c.project_id=? AND t.needs_review=1
+        """, (project_id,))[0]["total"] if project_id else 0
+        pending = running["permission"] if running and running["chat"] == chat_id else None
+        permission_view = {key: pending[key] for key in ("id", "options", "title")} if pending and not pending["choice"] else None
+        return {
+            "projects": projects, "projectId": project_id,
+            "chats": chats, "chatId": chat_id, "turns": turns,
+            "focusedTurn": turn_id if anchor else None, "reviewCount": review_count,
+            "inbox": file_list(project_id, "inbox") if project_id else [],
+            "outbox": file_list(project_id, "outbox") if project_id else [],
+            "active": {"id": running["id"], "chat": running["chat"]} if running else None,
+            "permission": permission_view,
+            "queued": query("SELECT count(*) AS size FROM turns WHERE status='queued'")[0]["size"],
+            "engine": "authorizing" if login else (engine_result or "unknown"),
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Palm"
+    sys_version = ""
+
+    def address_string(self):
+        return "local"
+
+    def log_message(self, *args):
+        pass
+
+    def write_headers(self, status, kind, length, extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        for key, value in extra:
+            self.send_header(key, value)
+        self.end_headers()
+
+    def send_json(self, value, status=200):
+        data = json.dumps(value, ensure_ascii=False).encode()
+        self.write_headers(status, "application/json; charset=utf-8", len(data))
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def length(self):
+        try:
+            return int(self.headers["Content-Length"])
+        except (ValueError, TypeError):
+            return None
+
+    def body(self):
+        size = self.length()
+        if size is None or not 0 < size <= 256 * 1024:
+            raise PublicError("请求格式或长度无效。")
+        if self.headers.get_content_type() != "application/json":
+            raise PublicError("请求类型无效。", 415)
+        try:
+            data = json.loads(self.rfile.read(size))
+        except (ValueError, UnicodeError):
+            raise PublicError("请求格式无效。") from None
+        if not isinstance(data, dict):
+            raise PublicError("请求格式无效。")
+        return data
+
+    def download(self, project_id, name, directory="outbox", preview=False):
+        if not name_ok(name):
+            raise PublicError("文件名无效。")
+        content_type = PREVIEW_TYPES.get(Path(name).suffix.lower()) if preview else "application/octet-stream"
+        if not content_type:
+            raise PublicError("此格式请下载后查看。", 415)
+        with file_folder(project_id, directory) as folder:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            with os.fdopen(fd, "rb") as content:
+                info = os.fstat(content.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise PublicError("文件不存在。", 404)
+                size = min(info.st_size, 256 * 1024) if preview and content_type.startswith("text/") else info.st_size
+                disposition = "inline" if preview else "attachment"
+                self.write_headers(200, content_type, size, (
+                    ("Content-Disposition", f"{disposition}; filename*=UTF-8''" + quote(name, safe="")),
+                ))
+                remaining = size if self.command != "HEAD" else 0
+                while remaining:
+                    chunk = content.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+
+    def route(self, mutate):
+        url = urlsplit(self.path)
+        path = url.path
+        params = {key: value[0] for key, value in parse_qs(url.query, max_num_fields=10).items()}
+        if mutate and self.headers.get("Origin") != ORIGIN:
+            raise PublicError("请从掌心助理网页发起请求。", 403)
+
+        if not mutate:
+            if path == "/api/antigravity/state":
+                return self.send_json(state_view(params.get("project"), params.get("chat"), params.get("turn")))
+            if path == "/api/antigravity/download":
+                return self.download(params.get("project"), params.get("name"), params.get("kind", "outbox"))
+            if path == "/api/antigravity/preview":
+                return self.download(params.get("project"), params.get("name"), params.get("kind", "outbox"), preview=True)
+            if path == "/api/antigravity/tasks":
+                return self.send_json(task_history(params.get("project"), params.get("before")))
+            if path == "/api/antigravity/search":
+                return self.send_json(search(params.get("project"), params.get("q")))
+            if path == "/api/antigravity/export":
+                name, data = export_chat(params.get("chat"))
+                self.write_headers(200, "text/markdown; charset=utf-8", len(data), (
+                    ("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name + ".md", safe="")),
+                ))
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+            if path == "/api/antigravity/models":
+                try:
+                    return self.send_json(model_catalog(Wire, force=params.get("refresh") == "1"))
+                except RpcError as error:
+                    if auth_required(error):
+                        raise PublicError("请先连接 Google 账号。", 409) from None
+                    raise
+            if path == "/api/antigravity/usage":
+                if engine_result == "authorization_required" or login:
+                    raise PublicError("请先连接 Google 账号。", 409)
+                return self.send_json(usage_snapshot(Wire, force=params.get("refresh") == "1"))
+        else:
+            if path == "/api/antigravity/upload":
+                if self.headers.get_content_type() != "application/octet-stream":
+                    raise PublicError("文件上传格式无效。", 415)
+                result = save_upload(params.get("project"), params.get("name"), self.rfile, self.length())
+                return self.send_json(result, 201)
+            body = self.body()
+            if path == "/api/antigravity/projects":
+                return self.send_json(create_project(body.get("name")), 201)
+            if path == "/api/antigravity/chats":
+                writable(body.get("project"))
+                chat_id = identifier()
+                title = body.get("title")
+                if not isinstance(title, str) or not title.strip() or len(title.strip()) > 80:
+                    raise PublicError("请输入 1 到 80 个字符的对话名称。")
+                with lock:
+                    writable(body["project"])
+                    execute("INSERT INTO chats (id,project_id,title,session_id,updated) VALUES (?,?,?,?,?)", (chat_id, body["project"], title.strip(), None, now()))
+                return self.send_json({"id": chat_id}, 201)
+            if path == "/api/antigravity/projects/update":
+                return self.send_json(update_entity("project", body))
+            if path == "/api/antigravity/chats/update":
+                return self.send_json(update_entity("chat", body))
+            if path == "/api/antigravity/tasks/review":
+                return self.send_json(review_turn(body))
+            if path == "/api/antigravity/files/delete":
+                return self.send_json(delete_file(body))
+            if path == "/api/antigravity/models/select":
+                return self.send_json(set_model(body))
+            if path == "/api/antigravity/turns":
+                return self.send_json(start_turn(body.get("chat"), body), 202)
+            if path == "/api/antigravity/permissions":
+                return self.send_json(action(body.get("turn"), body))
+            if path == "/api/antigravity/cancel":
+                return self.send_json(action(body.get("turn"), body, cancel=True))
+            if path == "/api/antigravity/engine/check":
+                return self.send_json({"engine": probe()})
+            if path == "/api/antigravity/engine/login":
+                return self.send_json(begin_login())
+            if path == "/api/antigravity/engine/authorize":
+                return self.send_json(finish_login(body.get("token"), body.get("code")))
+        raise PublicError("路径不存在。", 404)
+
+    def handle_route(self, mutate):
+        try:
+            self.route(mutate)
+        except PublicError as error:
+            self.send_json({"error": str(error)}, error.status)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                self.send_json({"error": "文件或服务暂时不可用。"}, 404)
+            else:
+                log.warning("I/O error during %s (%s)", self.command, type(error).__name__)
+                self.send_json({"error": "服务暂不可用，请检查服务器状态。"}, 503)
+        except (RpcError, ValueError, TypeError) as error:
+            log.warning("Request could not complete (%s)", type(error).__name__)
+            self.send_json({"error": "操作未完成，请检查输入或 Antigravity 状态。"}, 502)
+
+    def do_GET(self):
+        self.handle_route(False)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        self.handle_route(True)
+
+
+class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+
+def main():
+    import grp
+
+    logging.basicConfig(level=logging.INFO)
+    initialize_db()
+    WEB_SOCKET.unlink(missing_ok=True)
+    with UnixHTTP(str(WEB_SOCKET), Handler) as service:
+        group_name = os.environ.get("PALM_AGY_WEB_GROUP", "www-data")
+        os.chown(WEB_SOCKET, -1, grp.getgrnam(group_name).gr_gid)
+        WEB_SOCKET.chmod(0o660)
+        service.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

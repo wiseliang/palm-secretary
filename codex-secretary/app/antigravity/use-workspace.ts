@@ -25,7 +25,10 @@ export function useWorkspace() {
     try {
       const snapshot = await getSnapshot(scope.current, current.signal);
       if (current.signal.aborted) return;
-      const settledScope = { projectId: snapshot.projectId, chatId: snapshot.chatId };
+      const settledScope = {
+        projectId: snapshot.projectId, chatId: snapshot.chatId,
+        turnId: snapshot.focusedTurn ?? null,
+      };
       scope.current = settledScope;
       confirmed.current = settledScope;
       switchPending.current = false;
@@ -33,7 +36,7 @@ export function useWorkspace() {
       setSwitching(false);
       setFault(null);
       const url = new URL(window.location.href);
-      for (const [key, value] of [['project', snapshot.projectId], ['chat', snapshot.chatId]] as const) {
+      for (const [key, value] of [['project', snapshot.projectId], ['chat', snapshot.chatId], ['turn', settledScope.turnId]] as const) {
         if (value) url.searchParams.set(key, value);
         else url.searchParams.delete(key);
       }
@@ -53,7 +56,7 @@ export function useWorkspace() {
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
-    scope.current = { projectId: query.get('project'), chatId: query.get('chat') };
+    scope.current = { projectId: query.get('project'), chatId: query.get('chat'), turnId: query.get('turn') };
     let mounted = true;
     const start = window.setTimeout(() => {
       void refresh().then(async (snapshot) => {

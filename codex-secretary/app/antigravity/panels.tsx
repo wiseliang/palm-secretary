@@ -4,8 +4,8 @@ import {
   ArrowClockwise, ArrowSquareOut, ChatCircleDots, CopySimple, DownloadSimple, FileText,
   FolderOpen, Paperclip, Plus, X,
 } from '@phosphor-icons/react';
-import { useEffect, useId, useRef, type FormEvent, type ReactNode } from 'react';
-import { downloadHref, type FileItem, type Snapshot } from './api';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { canPreview, downloadHref, previewHref, type FileItem, type Snapshot } from './api';
 
 export function Dialog({ title, onClose, children }: {
   title: string; onClose: () => void; children: ReactNode;
@@ -51,13 +51,13 @@ export function ProjectPanel({ data, onProject, onChat, onCreate }: ProjectPanel
         <FolderOpen size={19} aria-hidden />
         <select id={projectSelect} value={data.projectId ?? ''} disabled={!data.projects.length}
           onChange={(event) => onProject(event.currentTarget.value)}>
-          {!data.projects.length && <option value="">还没有项目</option>}
-          {data.projects.map((project) => <option value={project.id} key={project.id}>{project.name}</option>)}
+          {!data.projectId && <option value="">{data.projects.length ? '请选择项目' : '还没有项目'}</option>}
+          {data.projects.map((project) => <option value={project.id} key={project.id}>{project.name}{project.archived ? '（已归档）' : ''}</option>)}
         </select>
       </div>
       <div className="ag-panel-label ag-chat-label">
         <span>对话</span>
-        <button type="button" className="ag-icon-button" disabled={!data.projectId} aria-label="新建对话"
+        <button type="button" className="ag-icon-button" disabled={!data.projectId || !!data.projects.find((project) => project.id === data.projectId)?.archived} aria-label="新建对话"
           onClick={() => onCreate('chat')}><Plus size={19} /></button>
       </div>
       {data.chats.length ? (
@@ -67,7 +67,7 @@ export function ProjectPanel({ data, onProject, onChat, onCreate }: ProjectPanel
               <button type="button" className="ag-thread" aria-current={data.chatId === chat.id ? 'true' : undefined} title={chat.title}
                 onClick={() => onChat(chat.id)}>
                 <ChatCircleDots size={19} aria-hidden />
-                <span>{chat.title}</span>
+                <span>{chat.title}{chat.archived ? '（已归档）' : ''}</span>
                 {data.active?.chat === chat.id && <i className="ag-dot" aria-label="正在运行" />}
               </button>
             </li>
@@ -84,20 +84,37 @@ function readableSize(size: number) {
   return `${(size / 1024 ** 2).toFixed(1)} MiB`;
 }
 
-export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, onPick, onUpload, onDone }: {
+export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, onPick, onUpload, onDone, readOnly, onDelete }: {
   projectId: string; files: FileItem[]; tab: 'inbox' | 'outbox'; selected: string[]; uploading: boolean;
-  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[]) => void; onDone: () => void;
+  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[]) => void; onDone: () => void; readOnly: boolean;
+  onDelete: (kind: 'inbox' | 'outbox', name: string) => Promise<void>;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
+  const [deletion, setDeletion] = useState<string | null>(null);
+  const [fileError, setFileError] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  async function remove() {
+    if (!deletion || deleting) return;
+    setDeleting(true);
+    setFileError('');
+    try {
+      await onDelete(tab, deletion);
+      setDeletion(null);
+    } catch (error) {
+      setFileError(error instanceof Error ? error.message : '文件删除失败。');
+    } finally {
+      setDeleting(false);
+    }
+  }
   return (
     <div className="ag-files-panel">
       <div className="ag-segment" aria-label="文件类型">
-        <button type="button" aria-pressed={tab === 'inbox'} onClick={() => onTab('inbox')}>附件</button>
-        <button type="button" aria-pressed={tab === 'outbox'} onClick={() => onTab('outbox')}>成果</button>
+        <button type="button" aria-pressed={tab === 'inbox'} onClick={() => { setDeletion(null); setFileError(''); onTab('inbox'); }}>附件</button>
+        <button type="button" aria-pressed={tab === 'outbox'} onClick={() => { setDeletion(null); setFileError(''); onTab('outbox'); }}>成果</button>
       </div>
       {tab === 'inbox' && (
         <div className="ag-file-toolbar">
-          <button type="button" className="ag-button" onClick={() => fileInput.current?.click()} disabled={uploading}>
+          <button type="button" className="ag-button" onClick={() => fileInput.current?.click()} disabled={uploading || readOnly}>
             <Paperclip size={18} />{uploading ? '正在上传…' : '上传附件'}
           </button>
           <small className="ag-muted">单个文件最多 20 MiB</small>
@@ -117,7 +134,7 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
                 <label className="ag-file-row">
                   <FileText size={22} aria-hidden />
                   <span><strong>{file.name}</strong><small>{readableSize(file.size)}</small></span>
-                  <input type="checkbox" checked={selected.includes(file.name)} onChange={() => onPick(file.name)} />
+                  <input type="checkbox" disabled={readOnly} checked={selected.includes(file.name)} onChange={() => onPick(file.name)} />
                 </label>
               ) : (
                 <a className="ag-file-row" href={downloadHref(projectId, file.name)} download={file.name}>
@@ -126,10 +143,22 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
                   <DownloadSimple size={21} aria-hidden />
                 </a>
               )}
+              <div className="ag-file-actions">
+                {canPreview(file.name) && <a href={previewHref(projectId, tab, file.name)} target="_blank" rel="noopener noreferrer">预览</a>}
+                {!readOnly && <button type="button" disabled={deleting} onClick={() => { setDeletion(file.name); setFileError(''); }}>删除</button>}
+              </div>
             </li>
           ))}
         </ul>
       ) : <p className="ag-panel-empty ag-muted">{tab === 'inbox' ? '还没有附件' : '生成的文件会出现在这里'}</p>}
+      {deletion && <div className="ag-review">
+        <p>删除「{deletion}」？</p>
+        <div className="ag-panel-actions">
+          <button type="button" className="ag-button" disabled={deleting} onClick={() => void remove()}>确认删除</button>
+          <button type="button" className="ag-button" disabled={deleting} onClick={() => { setDeletion(null); setFileError(''); }}>取消</button>
+        </div>
+        {fileError && <p className="ag-notice" data-error="true" role="alert">{fileError}</p>}
+      </div>}
       {tab === 'inbox' && (
         <div className="ag-panel-footer">
           <span className="ag-muted" role="status">{selected.length ? `已选 ${selected.length} 个附件` : '请选择本次需要的附件'}</span>

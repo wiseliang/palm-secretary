@@ -1,27 +1,24 @@
 'use client';
 
 import {
-  ArrowLeft, ArrowUp, Check, Clock, CopySimple, Files,
-  List, Paperclip, Plus, ShieldCheck, Sparkle, Stop, Warning, X,
+  ArrowLeft, ArrowUp, Check, Clock, CopySimple, DotsThree, Files,
+  List, Paperclip, Plus, ShieldCheck, SlidersHorizontal, Sparkle, Stop, Warning, X,
 } from '@phosphor-icons/react';
 import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { downloadHref, post, upload, type FileItem, type Turn, type TurnStatus, type WorkspaceError } from './api';
+import { downloadHref, exportHref, post, upload, type FileItem, type Turn, type WorkspaceError } from './api';
 import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
 import { useWorkspace } from './use-workspace';
+import { ExportLink, ModelsPanel, SearchPanel, TasksPanel, UsagePanel, statusText } from './management';
 
-const statusText: Record<TurnStatus, string> = {
-  queued: '排队中', running: '执行中', waiting: '等待审批', cancelling: '正在停止',
-  completed: '已完成', failed: '执行失败', cancelled: '已停止', interrupted: '已中断', stopped: '已结束',
-};
 const suggestions = [
   { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
   { label: '写一份待办', requiresFiles: false, text: '请写一份三条以内的今日待办示例，保存为「今日待办.txt」并放入 outbox。' },
 ] as const;
 
-type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat';
+type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat' | 'tools' | 'tasks' | 'search' | 'models' | 'usage' | 'rename-project' | 'rename-chat';
 type Notice = { text: string; error?: boolean };
 const emptyNames: string[] = [];
 
@@ -63,8 +60,9 @@ const Reply = memo(function Reply({ text, projectId, files }: { text: string; pr
   );
 });
 
-const TurnView = memo(function TurnView({ turn, projectId, files, onCancel }: {
+const TurnView = memo(function TurnView({ turn, projectId, files, onCancel, onRetry }: {
   turn: Turn; projectId: string | null; files: FileItem[]; onCancel: (id: string) => void;
+  onRetry?: (prompt: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -73,7 +71,7 @@ const TurnView = memo(function TurnView({ turn, projectId, files, onCancel }: {
     return () => window.clearTimeout(timer);
   }, [copied]);
   return (
-    <article className="ag-turn" aria-label="一轮对话">
+    <article id={`ag-turn-${turn.id}`} className="ag-turn" aria-label="一轮对话">
       <div className="ag-user-message"><p>{turn.prompt}</p></div>
       {(turn.reply || turn.status !== 'completed') && (
         <div className="ag-answer">
@@ -84,6 +82,9 @@ const TurnView = memo(function TurnView({ turn, projectId, files, onCancel }: {
             </div>
             {turn.reply && <Reply text={turn.reply} projectId={projectId} files={files} />}
             {turn.details && turn.status !== 'completed' && <p className="ag-turn-detail">{turn.details}</p>}
+            {onRetry && !turn.needs_review && ['interrupted', 'failed'].includes(turn.status) && (
+              <button type="button" className="ag-link-button" onClick={() => onRetry(turn.prompt)}>复制到输入框重试</button>
+            )}
             {turn.status === 'queued' && <button type="button" className="ag-link-button" onClick={() => onCancel(turn.id)}>取消排队</button>}
             {turn.reply && (
               <button type="button" className="ag-icon-button ag-copy" aria-label={copied ? '已复制' : '复制回复'}
@@ -148,6 +149,8 @@ export default function Workspace() {
   const selected = projectId ? picks[projectId] ?? emptyNames : emptyNames;
   const activeProject = data?.projects.find((item) => item.id === projectId);
   const activeChat = data?.chats.find((item) => item.id === chatId);
+  const archived = Boolean(activeProject?.archived || activeChat?.archived);
+  const focusedTurn = data?.focusedTurn;
   const ready = data?.engine === 'ready';
   const draft = chatId ? drafts[chatId] ?? '' : '';
   const currentJob = data?.active?.chat === chatId ? data?.active : null;
@@ -175,8 +178,13 @@ export default function Workspace() {
   }, [chatId]);
   useEffect(() => {
     const pane = timeline.current;
-    if (pane && followTail.current) pane.scrollTop = pane.scrollHeight;
-  }, [data?.turns, chatId, data?.permission]);
+    if (pane && !focusedTurn && followTail.current) pane.scrollTop = pane.scrollHeight;
+  }, [data?.turns, chatId, data?.permission, focusedTurn]);
+  useEffect(() => {
+    if (!focusedTurn) return;
+    const node = document.getElementById(`ag-turn-${focusedTurn}`);
+    node?.scrollIntoView({ block: 'start' });
+  }, [focusedTurn]);
 
   async function run(label: string, operation: () => Promise<void>) {
     if (inFlight.current) return;
@@ -195,7 +203,7 @@ export default function Workspace() {
   }
 
   function openPanel(next: Panel) {
-    if (next !== 'account' && next !== 'projects' && next !== 'project' && !isCurrent(projectId, chatId)) return;
+    if (next !== 'account' && next !== 'usage' && next !== 'projects' && next !== 'project' && !isCurrent(projectId, chatId)) return;
     setNotice(null);
     setPanel(next);
   }
@@ -213,9 +221,9 @@ export default function Workspace() {
     void refresh({ projectId: id, chatId: null });
   }
 
-  function chooseChat(id: string) {
+  function chooseChat(id: string, turnId?: string | null) {
     setPanel(null);
-    void refresh({ projectId, chatId: id });
+    void refresh({ projectId, chatId: id, turnId });
   }
 
   function toggleFile(name: string) {
@@ -227,7 +235,7 @@ export default function Workspace() {
   }
 
   function addFiles(files: File[]) {
-    if (!projectId || !isCurrent(projectId, chatId)) return;
+    if (!projectId || activeProject?.archived || !isCurrent(projectId, chatId)) return;
     void run('upload', async () => {
       const added: string[] = [];
       try {
@@ -262,9 +270,29 @@ export default function Workspace() {
     });
   }
 
+  function updateProjectOrChat(kind: 'project' | 'chat', fields: { name?: string; title?: string; archived?: boolean }) {
+    const id = kind === 'project' ? projectId : chatId;
+    if (!id || !isCurrent(projectId, chatId)) return;
+    void run('update', async () => {
+      await post(kind === 'project' ? 'projects/update' : 'chats/update', { id, ...fields });
+      await refresh();
+      setPanel(null);
+      setNotice({ text: '设置已保存。' });
+    });
+  }
+
+  async function removeFile(kind: 'inbox' | 'outbox', name: string) {
+    if (!projectId || !isCurrent(projectId, chatId)) return;
+    await post('files/delete', { project: projectId, kind, name });
+    if (kind === 'inbox') setPicks((previous) => ({
+      ...previous, [projectId]: (previous[projectId] ?? []).filter((item) => item !== name),
+    }));
+    await refresh();
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!chatId || !draft.trim() || !ready || !isCurrent(projectId, chatId)) return;
+    if (!chatId || !draft.trim() || !ready || archived || focusedTurn || !isCurrent(projectId, chatId)) return;
     const signature = JSON.stringify([chatId, draft, selected]);
     if (sendId.current?.signature !== signature) {
       sendId.current = { signature, id: crypto.randomUUID().replaceAll('-', '') };
@@ -314,6 +342,7 @@ export default function Workspace() {
         <Link className="ag-back" href="/" aria-label="返回掌心助理"><ArrowLeft size={18} /><span>掌心助理</span></Link>
         <span className="ag-header-rule" aria-hidden />
         <div className="ag-brand"><span className="ag-brand-mark"><Sparkle size={19} weight="fill" /></span><strong>Antigravity</strong></div>
+        {data && !signedOut && <button type="button" className="ag-quota-button" onClick={() => openPanel('usage')}>余额</button>}
         {data && !signedOut && <button type="button" className="ag-account-button" onClick={() => openPanel('account')}>
           <i className="ag-dot" data-ready={ready} aria-hidden />{accountLabel}
         </button>}
@@ -340,7 +369,8 @@ export default function Workspace() {
                 <button type="button" className="ag-icon-button ag-file-button" aria-label="打开文件" disabled={!projectId || switching} onClick={() => showFiles('outbox')}>
                   <Files size={22} />{data.outbox.length > 0 && <i aria-hidden />}
                 </button>
-                <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId || switching} onClick={() => openPanel('chat')}><Plus size={22} /></button>
+                <button type="button" className="ag-icon-button" aria-label="项目工具" disabled={!projectId || switching} onClick={() => openPanel('tools')}><DotsThree size={25} weight="bold" /></button>
+                <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId || switching || !!activeProject?.archived} onClick={() => openPanel('chat')}><Plus size={22} /></button>
               </div>
             </div>
             <div className="ag-timeline" ref={timeline} onScroll={() => {
@@ -348,7 +378,12 @@ export default function Workspace() {
               if (pane) followTail.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 100;
             }}>
               <div className="ag-timeline-inner">
-                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox} onCancel={cancel} />) :
+                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox} onCancel={cancel} onRetry={archived ? undefined : (text) => {
+                  if (!isCurrent(projectId, chatId)) return;
+                  setDraft(text);
+                  if (focusedTurn) void refresh({ projectId, chatId });
+                  else composer.current?.focus();
+                }} />) :
                   !ready ? <EmptyConversation title="连接你的 Antigravity" text="用自己的 Google 账号授权一次，之后可以在手机上直接发任务。" action="连接 Google 账号" onAction={() => openPanel('account')} /> :
                   !projectId ? <EmptyConversation title="新建一个项目" text="在项目里保存对话、附件和生成的文件。" action="新建项目" onAction={() => openPanel('project')} /> :
                   !chatId ? <EmptyConversation title="开始一段对话" text="新建对话，继续处理这个项目里的文件和任务。" action="新建对话" onAction={() => openPanel('chat')} /> :
@@ -363,6 +398,9 @@ export default function Workspace() {
             <div className="ag-footer">
               <div className="ag-footer-inner">
                 <NoticeLine notice={panel ? null : notice ?? (fault ? { text: fault.message, error: true } : null)} />
+                {!!focusedTurn && <button type="button" className="ag-button" onClick={() => void refresh({ projectId, chatId })}>回到最新消息</button>}
+                {!panel && !switching && !!data.reviewCount && !focusedTurn && <button type="button" className="ag-button ag-review-open" onClick={() => openPanel('tasks')}>有 {data.reviewCount} 个中断任务待核对</button>}
+                {archived && <p className="ag-muted ag-archive-note">此范围已归档，可在「项目工具」中恢复。</p>}
                 {switching && fault && <button type="button" className="ag-button" onClick={() => void refresh()}>重试切换</button>}
                 {!switching && !!data.permission && !!currentJob && (
                   <section className="ag-approval" aria-label="操作审批">
@@ -380,7 +418,7 @@ export default function Workspace() {
                     </div>
                   </section>
                 )}
-                {chatId && <form className="ag-composer" onSubmit={submit}>
+                {chatId && !archived && !focusedTurn && <form className="ag-composer" onSubmit={submit}>
                   {!!selected.length && <div className="ag-attachments" aria-label="已选附件">
                     {selected.map((name) => <button type="button" className="ag-attachment" key={name} onClick={() => toggleFile(name)}
                       aria-label={`移除附件 ${name}`}><Paperclip size={15} /><span>{name}</span><X size={14} /></button>)}
@@ -391,6 +429,7 @@ export default function Workspace() {
                     }} />
                   <div className="ag-composer-actions">
                     <button type="button" className="ag-icon-button" aria-label="添加附件" disabled={switching} onClick={() => showFiles('inbox')}><Paperclip size={22} /></button>
+                    <button type="button" className="ag-icon-button" aria-label="切换模型" disabled={switching || !ready} onClick={() => openPanel('models')}><SlidersHorizontal size={20} /></button>
                     <span className="ag-composer-spacer" />
                     {currentJob && <button type="button" className="ag-button ag-stop" onClick={() => cancel(currentJob.id)} disabled={switching || Boolean(pending)}><Stop size={15} weight="fill" />停止</button>}
                     <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || switching || !draft.trim() || Boolean(pending)}>
@@ -405,11 +444,11 @@ export default function Workspace() {
       )}
       {panel && data && !signedOut && (
         <Dialog key={panel} title={
-          panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'project' ? '新建项目' : '新建对话'
+          panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
         } onClose={() => setPanel(null)}>
           {panel === 'projects' && panelProps && <ProjectPanel {...panelProps} />}
           {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
-            onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} />}
+            onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} readOnly={!!activeProject?.archived} onDelete={removeFile} />}
           {panel === 'account' && <AccountPanel ready={ready} link={loginLink} busy={pending === 'account'}
             onCheck={() => void run('account', async () => { await post('engine/check', {}); await refresh(); })}
             onGenerate={() => void run('account', async () => {
@@ -421,6 +460,33 @@ export default function Workspace() {
               await navigator.clipboard.writeText(text);
               setNotice({ text: '授权链接已复制。' });
             })} />}
+          {panel === 'tasks' && projectId && <TasksPanel key={projectId} projectId={projectId} onOpen={chooseChat} onRefresh={() => void refresh()} />}
+          {panel === 'search' && projectId && <SearchPanel key={projectId} projectId={projectId} onOpen={chooseChat} />}
+          {panel === 'models' && projectId && !activeProject?.archived && <ModelsPanel key={projectId} projectId={projectId} selected={activeProject?.model} onChange={() => void refresh()} />}
+          {panel === 'usage' && <UsagePanel />}
+          {panel === 'tools' && <div className="ag-tool-list">
+            <button type="button" className="ag-button" onClick={() => openPanel('tasks')}>任务中心</button>
+            <button type="button" className="ag-button" onClick={() => openPanel('search')}>搜索项目</button>
+            <button type="button" className="ag-button" disabled={!ready || !!activeProject?.archived} onClick={() => openPanel('models')}>模型设置</button>
+            {chatId && <ExportLink href={exportHref(chatId)} />}
+            <button type="button" className="ag-button" onClick={() => openPanel('rename-project')}>重命名项目</button>
+            <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('project', { archived: !activeProject?.archived })}>{activeProject?.archived ? '恢复项目' : '归档项目'}</button>
+            {chatId && !activeProject?.archived && <>
+              <button type="button" className="ag-button" onClick={() => openPanel('rename-chat')}>重命名对话</button>
+              <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('chat', { archived: !activeChat?.archived })}>{activeChat?.archived ? '恢复对话' : '归档对话'}</button>
+            </>}
+          </div>}
+          {(panel === 'rename-project' || panel === 'rename-chat') && <form className="ag-form" onSubmit={(event) => {
+            event.preventDefault();
+            const value = String(new FormData(event.currentTarget).get('name') ?? '').trim();
+            if (!value) return;
+            if (panel === 'rename-project') updateProjectOrChat('project', { name: value });
+            else updateProjectOrChat('chat', { title: value });
+          }}>
+            <label htmlFor="ag-rename">名称</label>
+            <input id="ag-rename" name="name" className="ag-input" maxLength={panel === 'rename-project' ? 50 : 80} required defaultValue={panel === 'rename-project' ? activeProject?.name : activeChat?.title} />
+            <button className="ag-button ag-primary" disabled={pending === 'update'}>保存名称</button>
+          </form>}
           {(panel === 'project' || panel === 'chat') && <form className="ag-form" onSubmit={create}>
             <label htmlFor="ag-create-name">{panel === 'project' ? '项目名称' : '对话名称'}</label>
             <input className="ag-input" type="text" id="ag-create-name" name="name" maxLength={panel === 'project' ? 50 : 80} required />
