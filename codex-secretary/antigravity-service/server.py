@@ -29,6 +29,9 @@ WEB_SOCKET = Path(os.environ.get("PALM_AGY_WEB_SOCKET", "/run/palm-antigravity/w
 FILE_LIMIT = 20 * 1024 ** 2
 MIN_FREE = 4 * 1024 ** 3
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+REGION_REASON = "User location is not supported for the API use."
+REGION_WARNING = "⚠ FAILED_PRECONDITION (code 400): " + REGION_REASON
+REGION_DETAIL = "Google 拒绝了本次请求：当前地区不受支持。请用官方 Antigravity 检查账号能否对话。"
 log = logging.getLogger("palm-antigravity")
 
 lock = threading.RLock()
@@ -114,6 +117,10 @@ def initialize_db():
                 details='服务重启，请先核对已有成果。'
             WHERE status IN ('running','waiting','cancelling')
         """, (now(),))
+        db.execute("""
+            UPDATE turns SET status='failed', details=?, reply=''
+            WHERE status='completed' AND trim(reply, ?) = ?
+        """, (REGION_DETAIL, " \n\r\t", REGION_WARNING))
         db.execute("CREATE INDEX IF NOT EXISTS turn_chat ON turns(chat_id)")
         db.execute("CREATE INDEX IF NOT EXISTS chat_project ON chats(project_id)")
 
@@ -603,13 +610,20 @@ def process_turn(state, record, prompt, attachments):
                     if reason == "cancelled":
                         update_turn(turn_id, "cancelled")
                     elif reason == "end_turn":
-                        update_turn(turn_id, "completed")
+                        reply = query("SELECT reply FROM turns WHERE id=?", (turn_id,))[0]["reply"]
+                        if reply.strip() == REGION_WARNING:
+                            execute("UPDATE turns SET status='failed', details=?, finished=?, reply='' WHERE id=?",
+                                    (REGION_DETAIL, now(), turn_id))
+                        else:
+                            update_turn(turn_id, "completed")
                     else:
                         update_turn(turn_id, "stopped", "Antigravity 已结束这一轮：" + str(reason or "未提供原因"))
                     return
             update_turn(turn_id, "interrupted", "本轮运行超时，请检查已有结果。")
     except (OSError, ValueError, RpcError, PublicError) as error:
-        if auth_required(error):
+        if isinstance(error, RpcError) and REGION_REASON.casefold() in str(error).casefold():
+            detail = REGION_DETAIL
+        elif auth_required(error):
             with lock:
                 engine_result = "authorization_required"
             detail = "请先完成 Google 账号授权，再发送任务。"

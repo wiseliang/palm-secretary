@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 
 APP = Path(__file__).resolve().parents[1]
 ORIGIN = "https://ai.wiseliang.cloud"
+REGION_REASON = "User location is not supported for the API use."
+REGION_WARNING = f"\n⚠ FAILED_PRECONDITION (code 400): {REGION_REASON}\n"
 
 
 class UnixConnection(http.client.HTTPConnection):
@@ -88,11 +90,16 @@ def fixture(client, workspaces):
                 outcome = read()
                 assert outcome["result"]["outcome"]["optionId"] == "allow"
                 (job_dir / "outbox" / "结果.txt").write_text("完成")
-            write({"jsonrpc": "2.0", "method": "session/update", "params": {
-                "sessionId": session_id, "update": {
-                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "收到"},
-                },
-            }})
+            if name.startswith("region RPC"):
+                write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 400, "message": REGION_REASON}})
+                return
+            chunks = (REGION_WARNING[:35], REGION_WARNING[35:]) if name.startswith("region stream") else ("收到",)
+            for chunk in chunks:
+                write({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": session_id, "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk},
+                    },
+                }})
             response(prompt, {"stopReason": "end_turn"})
         except (BrokenPipeError, json.JSONDecodeError):
             return
@@ -208,6 +215,11 @@ def main():
             time.sleep(.2)
             request("POST", "cancel", {"turn": "3" * 32})
             wait_for(lambda snapshot: not snapshot["active"] and snapshot["turns"][-1]["status"] == "cancelled")
+            for request_id, text in (("8" * 32, "region stream"), ("9" * 32, "region RPC")):
+                request("POST", "turns", {**turn, "text": text, "requestId": request_id}, code=202)
+                failed = wait_for(lambda snapshot: next((item for item in snapshot["turns"]
+                    if item["id"] == request_id and item["status"] == "failed"), None))
+                assert not failed["reply"] and "当前地区不受支持" in failed["details"]
             process.terminate()
             process.wait(timeout=5)
             web.unlink(missing_ok=True)
@@ -216,16 +228,21 @@ def main():
                                    ("6"*32,chat,"recover","running",1,"{}"))
                 fixture_db.execute("INSERT INTO turns (id,chat_id,prompt,status,created) VALUES (?,?,?,?,?)",
                                    ("7"*32,chat,"queued after restart","queued",2))
+                fixture_db.execute("INSERT INTO turns (id,chat_id,prompt,status,created,reply) VALUES (?,?,?,?,?,?)",
+                                   ("a"*32,chat,"previous rejection","completed",3,REGION_WARNING))
             process = start_server()
             check = request("GET","state")
             assert check["reviewCount"]==1 and check["queued"]==1 and not check["active"]
+            migrated = next(item for item in check["turns"] if item["id"] == "a" * 32)
+            assert migrated["status"] == "failed" and not migrated["reply"] and "当前地区不受支持" in migrated["details"]
             inspection = request("POST","tasks/review",{"id":"6"*32})
             assert inspection["needsReview"] and inspection["results"]==["结果.txt"]
             request("POST","tasks/review",{"id":"6"*32,"confirmed":True})
-            wait_for(lambda snapshot: not snapshot["active"] and snapshot["turns"][-1]["status"]=="completed")
+            wait_for(lambda snapshot: not snapshot["active"] and any(
+                item["id"] == "7" * 32 and item["status"] == "completed" for item in snapshot["turns"]))
             request("POST","files/delete",{"project":project,"kind":"inbox","name":"输入.txt"})
             assert not (work/project/"inbox"/"输入.txt").exists()
-            print("Files, previews, delete, permissions, queue, archive, models, search, Markdown export, restart recovery and task evidence passed.")
+            print("Files, previews, delete, permissions, queue, archive, models, search, export, restart recovery and Google region failures passed.")
         finally:
             process.terminate()
             process.wait(timeout=5)
