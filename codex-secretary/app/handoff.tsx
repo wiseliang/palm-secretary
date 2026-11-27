@@ -7,16 +7,16 @@ export type HandoffEngine = 'palm' | 'antigravity';
 export type HandoffTab = 'send' | 'inbox' | 'history';
 type ProjectRef = { engine: HandoffEngine; id: string; name: string };
 export type HandoffRecord = {
-  id: string; state: 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled'; created: number;
+  id: string; state: 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled' | 'restored'; created: number;
   source: ProjectRef; target: ProjectRef; existing: boolean; notes: string; recent: string[];
-  size: number; git: string | null; omitted: string[]; chat?: string;
+  size: number; git: string | null; omitted: string[]; chat?: string; recovery?: boolean; selectable?: boolean;
 };
 type Change = { path: string; operation: 'add' | 'update' | 'delete' | 'conflict'; size?: number };
 type Review = { changes: Change[]; gitChange: boolean; gitConflict: boolean; targetVersion: string | null };
 type Detail = { record: HandoffRecord; review?: Review | null; reviewError?: string };
 
 const names = { palm: '掌心助理', antigravity: 'Antigravity' };
-const phases = { draft: '待确认', pending: '待接手', applying: '结果待确认', accepted: '已接手', cancelled: '已撤回' };
+const phases = { draft: '待确认', pending: '待接手', applying: '结果待确认', accepted: '已接手', cancelled: '已撤回', restored: '已恢复' };
 const changes = { add: '新增', update: '修改', delete: '删除', conflict: '冲突' };
 const tabs: Record<HandoffTab, string> = { send: '转交当前项目', inbox: '待接手', history: '接替记录' };
 
@@ -44,7 +44,11 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
   const [tab, setTab] = useState(initial);
   const [records, setRecords] = useState<HandoffRecord[]>([]);
   const [detail, setDetail] = useState<Detail>();
-  const [preview, setPreview] = useState<{ path: string; text: string | null }>();
+  const [preview, setPreview] = useState<{ path: string; text: string | null; target?: string | null }>();
+  const [choices, setChoices] = useState<Change[]>();
+  const [sourcePaths, setSourcePaths] = useState<string[]>([]);
+  const [targetPaths, setTargetPaths] = useState<string[]>();
+  const [confirmRestore, setConfirmRestore] = useState(false);
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -76,6 +80,7 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
     setTab(next);
     setDetail(undefined);
     setPreview(undefined);
+    setConfirmRestore(false);
     setError('');
     if (next !== 'send') void work(refresh);
   }
@@ -85,25 +90,30 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
     if (!project || !notes.trim()) return;
     void work(async () => {
       setPreview(undefined);
-      setDetail(await request<Detail>('/preview', { engine, project, notes }));
+      setDetail(await request<Detail>('/preview', { engine, project, notes, selection: choices ? sourcePaths : undefined }));
     });
   }
 
   function view(record: HandoffRecord) {
     void work(async () => {
       setPreview(undefined);
-      setDetail(await request<Detail>('/' + record.id));
+      setConfirmRestore(false);
+      const value = await request<Detail>('/' + record.id);
+      setDetail(value);
+      setTargetPaths(value.record.existing && value.review && !value.review.gitChange && value.review.changes.length
+        ? value.review.changes.filter((change) => change.operation !== 'conflict').map((change) => change.path) : undefined);
     });
   }
 
-  function act(action: 'send' | 'accept' | 'cancel') {
+  function act(action: 'send' | 'accept' | 'cancel' | 'restore') {
     if (!detail) return;
     const { record, review } = detail;
     void work(async () => {
       const result = await request<Detail>(`/${record.id}/${action}`,
-        action === 'accept' ? { engine, targetVersion: review?.targetVersion ?? null } : { engine });
+        action === 'accept' ? { engine, targetVersion: review?.targetVersion ?? null, paths: record.state === 'pending' ? targetPaths : undefined } : { engine });
       setDetail({ record: result.record });
       setPreview(undefined);
+      setConfirmRestore(false);
       setTab('history');
       await refresh();
     });
@@ -112,7 +122,13 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
   const list = tab === 'inbox' ? records.filter((record) => record.target.engine === engine &&
     (record.state === 'pending' || record.state === 'applying')) : records;
   const plan = detail?.review;
-  const conflict = Boolean(plan?.gitConflict || plan?.changes.some((change) => change.operation === 'conflict'));
+  const hasConflicts = Boolean(plan?.changes.some((change) => change.operation === 'conflict'));
+  const selecting = detail?.record.state === 'pending' && detail.record.target.engine === engine && targetPaths !== undefined;
+  const cannotAccept = Boolean(plan?.gitConflict || (selecting ? !targetPaths.length : hasConflicts));
+
+  function choose(chosen: string[], file: string, checked: boolean) {
+    return checked ? [...chosen, file] : chosen.filter((item) => item !== file);
+  }
 
   return <section className="handoff">
     <div className="handoff-tabs" aria-label="接替操作">
@@ -138,24 +154,32 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
       </dl>
       {plan && <div className="handoff-diff">
         <h3>{detail.record.existing ? '相对接收项目的差异' : '将带过去的文件'}</h3>
-        {conflict && <p className="handoff-error" role="status">
-          {plan.gitConflict ? '双方的 Git 版本已分开，请先确认并统一提交。' : '双方修改了相同路径。请核对文件后刷新差异，冲突期间无法合入。'}
+        {(plan.gitConflict || hasConflicts) && <p className="handoff-error" role="status">
+          {plan.gitConflict ? '双方的 Git 版本不同，请先核对提交。' : '冲突文件会保留双方版本。你可以单独合入其他文件。'}
         </p>}
         {!plan.changes.length ? <p className="handoff-muted">没有文件变化。</p> :
           <ul>{plan.changes.map((change) => <li key={change.path}>
             <span data-operation={change.operation}>{changes[change.operation]}</span>
-            <span className="handoff-path">{change.path.replace(/^work\//, '')}</span>
-            {detail.record.state === 'pending' && change.size !== undefined && <button className="handoff-action"
+            <label className="handoff-path">
+              {selecting && <input type="checkbox" checked={targetPaths.includes(change.path)} disabled={busy || change.operation === 'conflict'}
+                onChange={(event) => setTargetPaths(choose(targetPaths, change.path, event.target.checked))} />}
+              {change.path.replace(/^work\//, '')}
+            </label>
+            {detail.record.state === 'pending' && (change.size !== undefined || detail.record.existing) && <button className="handoff-action"
               type="button" disabled={busy} aria-label={`预览 ${change.path}`} onClick={() => void work(async () => {
-                const result = await request<{ text: string | null }>(`/${detail.record.id}/file?` + new URLSearchParams({ path: change.path }));
-                setPreview({ path: change.path, text: result.text });
+                const result = await request<{ text: string | null; target?: string | null }>(`/${detail.record.id}/file?` + new URLSearchParams({ path: change.path }));
+                setPreview({ path: change.path, ...result });
               })}><FileText size={17} aria-hidden />预览</button>}
           </li>)}</ul>}
       </div>}
       {preview && <div className="handoff-preview">
         <header><h3>{preview.path}</h3><button type="button" className="handoff-action" onClick={() => setPreview(undefined)}>关闭预览</button></header>
-        {preview.text === null ? <p className="handoff-muted">此处可预览 64 KiB 以内的 UTF-8 文本。</p> : <pre>{preview.text}</pre>}
+        <div className="handoff-versions">
+          {preview.target !== undefined && <section><h4>接收侧当前内容</h4>{preview.target === null ? <p className="handoff-muted">没有可预览的文本</p> : <pre>{preview.target}</pre>}</section>}
+          <section><h4>转交内容</h4>{preview.text === null ? <p className="handoff-muted">没有可预览的文本</p> : <pre>{preview.text}</pre>}</section>
+        </div>
       </div>}
+      {confirmRestore && <p className="handoff-error">恢复会撤销本次合入。若合入后项目又有改动，系统会保留现状并提示你。</p>}
       {!!detail.record.omitted.length && <details className="handoff-omitted"><summary>未纳入快照的路径</summary>
         <ul>{detail.record.omitted.map((name) => <li key={name}>{name}</li>)}</ul>
       </details>}
@@ -169,12 +193,15 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
           disabled={busy} onClick={() => view(detail.record)}>查看差异</button>}
         {detail.record.target.engine === engine && (detail.record.state === 'pending' || detail.record.state === 'applying') && plan && <>
           {detail.record.state === 'pending' && <button className="handoff-action" type="button" disabled={busy} onClick={() => view(detail.record)}>刷新差异</button>}
-          <button className="handoff-action handoff-primary" type="button" disabled={busy || conflict}
+          <button className="handoff-action handoff-primary" type="button" disabled={busy || cannotAccept}
             onClick={() => act('accept')}>{detail.record.state === 'applying' ? '核对接手结果' : detail.record.existing ? '确认合入' : '接手项目'}</button>
         </>}
         {detail.record.state === 'accepted' && detail.record.target.engine === engine && <button
           className="handoff-action handoff-primary" type="button" disabled={busy}
           onClick={() => void work(async () => onUse(detail.record, makePrompt(detail.record)))}>打开接替对话</button>}
+        {detail.record.state === 'accepted' && detail.record.target.engine === engine && detail.record.recovery &&
+          <button className="handoff-action" type="button" disabled={busy}
+            onClick={() => confirmRestore ? act('restore') : setConfirmRestore(true)}>{confirmRestore ? '确认恢复' : '恢复到合入前'}</button>}
       </div>
     </> : tab === 'send' ? project ?
       <form className="handoff-compose" onSubmit={draft}>
@@ -182,7 +209,19 @@ export function HandoffPanel({ engine, project, initial, onUse }: HandoffProps) 
         <textarea id={notesId} rows={4} required maxLength={3000} value={notes}
           placeholder="例如：提纲已完成。请补充两个课堂案例，最后保存正式讲义。"
           onChange={(event) => setNotes(event.target.value)} />
-        <p className="handoff-muted">可转交普通文件和已提交的 Git 版本。每次最多 500 个文件，共 32 MiB。</p>
+        <button type="button" className="handoff-action" disabled={busy} onClick={() => void work(async () => {
+          const result = await request<{ files: Change[]; git: string | null }>('/choices', { engine, project });
+          setChoices(result.git ? result.files : undefined);
+          setSourcePaths([]);
+          if (!result.git) setError('当前项目是普通文件项目，可直接预览转交。');
+        })}>选择未提交改动</button>
+        {choices && <fieldset className="handoff-choices"><legend>要转交的 Git 工作区文件</legend>
+          {choices.length === 0 && <p className="handoff-muted">没有可选的未提交文件。</p>}
+          {choices.map((change) => <label key={change.path}><input type="checkbox" checked={sourcePaths.includes(change.path)}
+            onChange={(event) => setSourcePaths(choose(sourcePaths, change.path, event.target.checked))} />
+            <span>{changes[change.operation]} · {change.path.replace(/^work\//, '')}</span></label>)}
+        </fieldset>}
+        <p className="handoff-muted">每次最多 500 个文件，共 32 MiB。已暂存文件按工作区内容传递。</p>
         <button type="submit" className="handoff-action handoff-primary" disabled={!notes.trim() || busy}>
           <ArrowsLeftRight size={17} aria-hidden />{busy ? '正在读取项目…' : `预览转交给${names[destination]}`}
         </button>

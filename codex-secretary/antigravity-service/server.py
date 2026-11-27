@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
-from handoff_files import HandoffError, MAX_WIRE, TOKEN, install, receipt, snapshot
+from handoff_files import HandoffError, MAX_WIRE, TOKEN, install, preview_text, receipt, restore, snapshot
 
 ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
@@ -1126,7 +1126,7 @@ class HandoffHandler(Handler):
                 workdir = "repository" if body["package"]["manifest"]["git"] else None
             try:
                 if action == "snapshot":
-                    value = snapshot(root, workdir, body.get("data") is True)
+                    value = snapshot(root, workdir, body.get("data") is True, body.get("selection"))
                     if body.get("data") is not True:
                         recent = query("""
                             SELECT substr(t.prompt,1,140) AS title FROM turns t JOIN chats c ON c.id=t.chat_id
@@ -1135,6 +1135,11 @@ class HandoffHandler(Handler):
                         value = {"name": target["name"], "manifest": value,
                                  "recent": [row["title"].split("\n", 1)[0] for row in recent]}
                     return self.send_json(value)
+                if action == "restore":
+                    restore(root, body.get("id"))
+                    return self.send_json({"ok": True})
+                if action == "text":
+                    return self.send_json({"text": preview_text(root, workdir, body.get("path"))})
                 if action == "install":
                     token = body.get("id")
                     if not isinstance(token, str) or not TOKEN.fullmatch(token):

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import path from 'node:path';
@@ -9,18 +9,21 @@ import type { ProjectStore } from './project-store.js';
 
 type Engine = 'palm' | 'antigravity';
 type Entry = { hash: string; size: number; executable: boolean };
-type Manifest = { files: Record<string, Entry>; git: { head: string; shallow: string[] } | null; size: number; version: string; omitted: string[] };
+type Choice = { path: string; operation: 'add' | 'update' | 'delete' };
+type Manifest = { files: Record<string, Entry>; git: { head: string; shallow: string[] } | null; size: number; version: string; omitted: string[];
+  dirty?: Choice[]; overlay?: string[] };
 type Snapshot = { name: string; manifest: Manifest; recent: string[] };
 type Package = { manifest: Manifest; files: Record<string, string>; bundle: unknown };
 type ProjectRef = { engine: Engine; id: string; name: string };
 type Operation = 'add' | 'update' | 'delete' | 'conflict';
 type Change = { path: string; operation: Operation; size?: number };
-type Review = { targetVersion: string | null; changes: Change[]; gitChange: boolean; gitConflict: boolean };
-type Phase = 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled';
+type Review = { targetVersion: string | null; changes: Change[]; gitChange: boolean; gitConflict: boolean;
+  agreed?: string[]; agreedGit?: boolean };
+type Phase = 'draft' | 'pending' | 'applying' | 'accepted' | 'cancelled' | 'restored';
 type Handoff = {
   id: string; state: Phase; created: number; source: ProjectRef; target: ProjectRef;
   existing: boolean; base: Manifest | null; incoming: Manifest; notes: string; recent: string[];
-  applied?: Review; accepted?: number; chat?: string;
+  applied?: Review; accepted?: number; chat?: string; selection?: string[]; shared?: Manifest; recovery?: boolean;
 };
 type Body = Record<string, unknown>;
 type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
@@ -28,6 +31,7 @@ type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
 const ENGINE = z.enum(['palm', 'antigravity']);
 const ID = z.string().uuid();
 const PROJECT = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const PATHS = z.array(z.string().min(3).max(768)).max(500).transform((files) => [...new Set(files)].sort());
 const WIRE = 46 * 1024 * 1024;
 
 class HandoffIssue extends Error {
@@ -125,9 +129,14 @@ export function compareHandoff(base: Manifest | null, incoming: Manifest, curren
   const destination = current?.files ?? {};
   const names = new Set([...Object.keys(before), ...Object.keys(after)]);
   const finalPaths = new Set(Object.keys(destination));
+  const agreed = [];
   for (const name of [...names].sort()) {
     const from = before[name], to = after[name], atTarget = destination[name];
-    if (equal(from, to) || equal(to, atTarget)) continue;
+    if (equal(from, to)) continue;
+    if (equal(to, atTarget)) {
+      if (current) agreed.push(name);
+      continue;
+    }
     const conflict = !equal(from, atTarget);
     changes.push({ path: name, operation: conflict ? 'conflict' : !to ? 'delete' : atTarget ? 'update' : 'add', size: to?.size });
     if (!conflict) {
@@ -147,14 +156,27 @@ export function compareHandoff(base: Manifest | null, incoming: Manifest, curren
   const gitChange = newHead !== oldHead && newHead !== currentHead;
   const gitConflict = Boolean(current && (Boolean(current.git) !== Boolean(incoming.git) ||
     (gitChange && oldHead !== currentHead)));
-  return { targetVersion: current?.version ?? null, changes, gitChange, gitConflict };
+  return { targetVersion: current?.version ?? null, changes, gitChange, gitConflict, agreed,
+    agreedGit: Boolean(current && newHead === currentHead) };
 }
 
 function visible(record: Handoff) {
   const { incoming, source, target, ...fields } = record;
   return { id: fields.id, state: fields.state, created: fields.created, notes: fields.notes, recent: fields.recent,
     source, target, existing: record.existing, size: incoming.size, git: incoming.git?.head ?? null,
-    omitted: incoming.omitted, chat: fields.chat };
+    omitted: incoming.omitted, chat: fields.chat, recovery: record.recovery === true, selectable: record.existing };
+}
+
+function sharedAfter(record: Handoff, plan: Review): Manifest {
+  if (!record.base) return record.incoming;
+  const files = { ...record.base.files };
+  for (const path of [...plan.changes.map((entry) => entry.path), ...(plan.agreed ?? [])]) {
+    if (record.incoming.files[path]) files[path] = record.incoming.files[path];
+    else delete files[path];
+  }
+  const git = plan.gitChange || plan.agreedGit ? record.incoming.git : record.base.git;
+  const { incoming } = record;
+  return { ...incoming, files, git, version: createHash('sha256').update(JSON.stringify({ files, git })).digest('hex') };
 }
 
 function relation(record: Handoff, engine: Engine, project: string) {
@@ -224,28 +246,42 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   function palmRecent(project: string) {
     return projects.listTasks(project).slice(0, 4).map((task) => task.title.slice(0, 140));
   }
-  async function snapshot(ref: Pick<ProjectRef, 'engine' | 'id'>): Promise<Snapshot> {
+  async function snapshot(ref: Pick<ProjectRef, 'engine' | 'id'>, selection?: 'all' | 'choices' | string[]): Promise<Snapshot> {
     if (ref.engine === 'antigravity') {
-      const value = await antigravity<Snapshot>(socket, { action: 'snapshot', project: ref.id });
+      const value = await antigravity<Snapshot>(socket, { action: 'snapshot', project: ref.id, selection });
       return { ...value, recent: value.recent ?? [] };
     }
     return writes.reserve(ref.id, () => codexIdle(ref.id), async () => {
       const target = palmRef(ref.id);
-      const manifest = await local<Manifest>(helper, { action: 'snapshot', ...target });
+      const manifest = await local<Manifest>(helper, { action: 'snapshot', ...target, selection });
       return { name: target.name, manifest, recent: palmRecent(ref.id) };
     });
   }
-  async function pack(ref: ProjectRef) {
-    if (ref.engine === 'antigravity') return antigravity<Package>(socket, { action: 'snapshot', project: ref.id, data: true });
+  async function pack(ref: ProjectRef, selection?: string[]) {
+    if (ref.engine === 'antigravity') return antigravity<Package>(socket, { action: 'snapshot', project: ref.id, data: true, selection });
     return writes.reserve(ref.id, () => codexIdle(ref.id), async () =>
-      local<Package>(helper, { action: 'snapshot', ...palmRef(ref.id), data: true }));
+      local<Package>(helper, { action: 'snapshot', ...palmRef(ref.id), data: true, selection }));
   }
   async function review(record: Handoff) {
-    return compareHandoff(record.base, record.incoming, record.existing ? (await snapshot(record.target)).manifest : null);
+    const target = record.existing ? (await snapshot(record.target, record.selection ? 'all' : undefined)).manifest : null;
+    const plan = compareHandoff(record.base, record.incoming, target);
+    if (!record.selection) return plan;
+    if (target && target.git?.head !== record.incoming.git?.head) plan.gitConflict = true;
+    if (target) {
+      const selected = new Set(record.selection);
+      plan.changes = plan.changes.filter(({ path }) => !path.startsWith('work/') || selected.has(path) || !target.git);
+      plan.agreed = plan.agreed?.filter((path) => !path.startsWith('work/') || selected.has(path) || !target.git);
+      for (const item of plan.changes) if (target.omitted.includes(item.path)) item.operation = 'conflict';
+    } else {
+      for (const path of record.incoming.overlay ?? []) {
+        if (!Object.hasOwn(record.incoming.files, path)) plan.changes.push({ path, operation: 'delete' });
+      }
+    }
+    return plan;
   }
   async function apply(record: Handoff, plan: Review, data: Package) {
     const payload = { action: 'install', id: record.id, name: record.target.name, package: data,
-      targetVersion: plan.targetVersion, gitChange: plan.gitChange,
+      targetVersion: plan.targetVersion, gitChange: plan.gitChange, selective: Boolean(record.selection),
       changes: plan.changes.map((entry) => entry.path) };
     if (record.target.engine === 'antigravity') {
       return antigravity<{ chat: string }>(socket, { ...payload, project: record.target.id });
@@ -286,26 +322,35 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
     return { items: (await all()).filter((record) => record.state !== 'draft' &&
       (record.source.engine === engine || record.target.engine === engine)).slice(0, 40).map(visible) };
   });
+  post('/api/handoffs/choices', async (request) => serial(async () => {
+    const { engine, project } = z.object({ engine: ENGINE, project: z.string().regex(PROJECT) }).parse(request.body);
+    const { manifest } = await snapshot({ engine, id: project }, 'choices');
+    return { git: manifest.git?.head ?? null, files: manifest.dirty ?? [], omitted: manifest.omitted };
+  }));
   post('/api/handoffs/preview', async (request) => serial(async () => {
-    const body = z.object({ engine: ENGINE, project: z.string().regex(PROJECT), notes: z.string().trim().min(1).max(3000) }).parse(request.body);
-    const from = await snapshot({ engine: body.engine, id: body.project });
+    const body = z.object({ engine: ENGINE, project: z.string().regex(PROJECT), notes: z.string().trim().min(1).max(3000),
+      selection: PATHS.optional() }).parse(request.body);
+    if (body.selection?.some((name) => !name.startsWith('work/'))) throw new HandoffIssue('只可选择 Git 工作区文件', 400);
+    const from = await snapshot({ engine: body.engine, id: body.project }, body.selection);
     const items = await all();
     const last = items.filter((record) => record.state === 'accepted' && relation(record, body.engine, body.project))
       .sort((a, b) => (b.accepted ?? 0) - (a.accepted ?? 0))[0];
     const related = last && relation(last, body.engine, body.project);
+    const base = last?.shared ?? last?.incoming;
     const other: Engine = body.engine === 'palm' ? 'antigravity' : 'palm';
     const busy = items.find((record) => ['pending', 'applying'].includes(record.state) && relation(record, body.engine, body.project));
     if (busy) throw new HandoffIssue('这个项目已有待接手的交接，请先完成或撤回');
     const existing = items.find((record) => record.state === 'draft' && record.source.engine === body.engine &&
       record.source.id === body.project && record.incoming.version === from.manifest.version && record.notes === body.notes &&
-      record.target.id === (related?.id ?? record.target.id) && record.base?.version === last?.incoming.version);
+      record.target.id === (related?.id ?? record.target.id) && record.base?.version === base?.version);
     const newId = randomUUID();
     const record: Handoff = existing ?? {
       id: newId, state: 'draft', created: Date.now(),
       source: { engine: body.engine, id: body.project, name: from.name },
       target: related ?? { engine: other, id: other === 'palm' ? `p-${newId}` : newId.replaceAll('-', ''),
         name: from.name },
-      existing: Boolean(related), base: last?.incoming ?? null, incoming: from.manifest, notes: body.notes, recent: from.recent,
+      existing: Boolean(related), base: base ?? null, incoming: from.manifest, notes: body.notes, recent: from.recent,
+      selection: body.selection,
     };
     const plan = await review(record);
     if (!existing) await save(record.id, 'json', record);
@@ -323,7 +368,7 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
         relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('这个项目已有待接手的交接');
     if (items.some((item) => item.state === 'accepted' && (item.accepted ?? 0) >= record.created &&
         relation(item, record.source.engine, record.source.id))) throw new HandoffIssue('项目交接记录已更新，请重新预览');
-    const payload = await pack(record.source);
+    const payload = await pack(record.source, record.selection);
     if (payload.manifest.version !== record.incoming.version) throw new HandoffIssue('源项目内容已变化，请重新预览');
     await save(record.id, 'payload', payload);
     await setState(record, 'pending');
@@ -345,21 +390,38 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
     const record = await read<Handoff>(id(request));
     if (record.state !== 'pending' && record.state !== 'applying') throw new HandoffIssue('这份交接的文件预览已结束', 404);
     const entry = Object.hasOwn(record.incoming.files, name) && record.incoming.files[name];
-    if (!entry || entry.size > 64 * 1024) return { text: null };
-    const payload = await read<Package>(record.id, 'payload');
-    const bytes = Buffer.from(payload.files[name], 'base64');
-    try {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      return { text: /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text) ? null : text };
-    } catch { return { text: null }; }
+    if (!entry && (!record.base || !Object.hasOwn(record.base.files, name))) return { text: null };
+    let text: string | null = null;
+    if (entry && entry.size <= 64 * 1024) {
+      const payload = await read<Package>(record.id, 'payload');
+      try {
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(payload.files[name], 'base64'));
+        if (!/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(decoded)) text = decoded;
+      } catch { /* Binary files have no text preview. */ }
+    }
+    if (!record.existing) return { text };
+    const target = record.target;
+    const remote = { action: 'text', path: name };
+    const current = target.engine === 'antigravity'
+      ? await antigravity<{ text: string | null }>(socket, { ...remote, project: target.id })
+      : await writes.reserve(target.id, () => codexIdle(target.id), async () =>
+        local<{ text: string | null }>(helper, { ...remote, ...palmRef(target.id) }));
+    return { text, target: current.text };
   });
   post('/api/handoffs/:id/accept', async (request) => serial(async () => {
     const record = await read<Handoff>(id(request));
     if (record.state === 'accepted') return { record: visible(record) };
     if (record.state !== 'pending' && record.state !== 'applying') throw new HandoffIssue('当前记录无法接手');
-    const body = z.object({ engine: ENGINE, targetVersion: z.string().length(64).nullable() }).parse(request.body);
+    const body = z.object({ engine: ENGINE, targetVersion: z.string().length(64).nullable(), paths: PATHS.optional() }).parse(request.body);
     if (body.engine !== record.target.engine) throw new HandoffIssue('请在接收侧确认交接');
-    const plan = record.state === 'applying' && record.applied ? record.applied : await review(record);
+    const known = record.state === 'applying' && record.applied ? record.applied : await review(record);
+    const paths = new Set(body.paths);
+    if (body.paths && record.state === 'pending' && (!record.existing || !paths.size ||
+      [...paths].some((path) => !known.changes.some((entry) => entry.path === path)))) throw new HandoffIssue('请至少选择一个可合入文件');
+    const plan = body.paths && record.state === 'pending' ? { ...known, changes: known.changes.filter(({ path }) => paths.has(path)) } : known;
+    if (plan.gitChange && body.paths && known.changes.some(({ path }) => path.startsWith('work/') && !paths.has(path))) {
+      throw new HandoffIssue('已提交的 Git 版本需整体合入');
+    }
     if (plan.targetVersion !== body.targetVersion) throw new HandoffIssue('目标项目已变化，请重新打开差异预览');
     if (plan.gitConflict || plan.changes.some((entry) => entry.operation === 'conflict')) {
       throw new HandoffIssue('存在双方都修改的文件或 Git 版本冲突，请先处理冲突再接手');
@@ -378,8 +440,27 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
       throw error;
     }
     record.accepted = Date.now();
+    record.shared = sharedAfter(record, plan);
+    record.recovery = record.existing;
     await setState(record, 'accepted');
     await rm(ledgerFile(record.id, 'payload'), { force: true }).catch(() => undefined);
+    return { record: visible(record) };
+  }));
+  post('/api/handoffs/:id/restore', async (request) => serial(async () => {
+    const record = await read<Handoff>(id(request));
+    const { engine } = z.object({ engine: ENGINE }).parse(request.body);
+    if (engine !== record.target.engine || !record.recovery) throw new HandoffIssue('此接替无法在当前入口恢复');
+    if (record.state === 'restored') return { record: visible(record) };
+    if (record.state !== 'accepted') throw new HandoffIssue('这次合入未完成');
+    if ((await all()).some((item) => item.id !== record.id && relation(item, engine, record.target.id) && (
+      item.state === 'pending' || item.state === 'applying' || item.state === 'accepted' && (item.accepted ?? 0) > (record.accepted ?? 0)))) {
+      throw new HandoffIssue('项目有后续交接，请先处理最新的交接记录');
+    }
+    const body = { action: 'restore', id: record.id };
+    if (engine === 'antigravity') await antigravity(socket, { ...body, project: record.target.id });
+    else await writes.reserve(record.target.id, () => codexIdle(record.target.id), async () =>
+      local(helper, { ...body, ...palmRef(record.target.id) }));
+    await setState(record, 'restored');
     return { record: visible(record) };
   }));
   post('/api/handoffs/:id/cancel', async (request) => serial(async () => {

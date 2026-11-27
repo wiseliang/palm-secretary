@@ -174,7 +174,63 @@ try {
   assert.equal(git(work, 'rev-parse', 'HEAD'), git(gitDestination, 'rev-parse', 'HEAD'));
   assert.equal(git(work, 'status', '--porcelain'), '');
   assert.equal(await readFile(path.join(work, 'README.md'), 'utf8'), '交回的新提交');
-  console.log('Handoff fixture passed: both directions, restart, idempotence, cutoff, redaction, conflict, deletion, preservation, and clean shallow Git round-trip.');
+
+  const dirtySource = await projects.createProject('未提交改动验证');
+  const dirtyWork = path.join(projects.projectRoot(dirtySource.id), 'repository');
+  await mkdir(dirtyWork);
+  await projects.setProjectWorkdir(dirtySource.id, 'repository');
+  git(dirtyWork, 'init', '--initial-branch=main');
+  await writeFile(path.join(dirtyWork, 'notes.md'), '提交的讲义');
+  await writeFile(path.join(dirtyWork, 'other.md'), '提交的旁稿');
+  await writeFile(path.join(dirtyWork, 'remove.md'), '将删除');
+  git(dirtyWork, 'add', '.');
+  git(dirtyWork, 'commit', '-m', 'base');
+  await writeFile(path.join(dirtyWork, 'notes.md'), '暂存的讲义');
+  git(dirtyWork, 'add', 'notes.md');
+  await writeFile(path.join(dirtyWork, 'notes.md'), '工作区的讲义');
+  await writeFile(path.join(dirtyWork, 'other.md'), '不转交的旁稿');
+  await writeFile(path.join(dirtyWork, 'extra.bin'), Buffer.from([0, 100, 27]));
+  await rm(path.join(dirtyWork, 'remove.md'));
+  const index = await readFile(path.join(dirtyWork, '.git', 'index'));
+  const choices = await api('POST', '/choices', { engine: 'palm', project: dirtySource.id });
+  assert.deepEqual(choices.files.map((item) => item.path), ['work/extra.bin', 'work/notes.md', 'work/other.md', 'work/remove.md']);
+  const pick = await api('POST', '/preview', { engine: 'palm', project: dirtySource.id, notes: '只带两个文件',
+    selection: ['work/notes.md', 'work/extra.bin'] });
+  await send(pick.record);
+  await accept(pick.record, null);
+  const alternate = path.join(root, pick.record.target.id, 'repository');
+  assert.equal(await readFile(path.join(alternate, 'notes.md'), 'utf8'), '工作区的讲义');
+  assert.equal(await readFile(path.join(alternate, 'other.md'), 'utf8'), '提交的旁稿');
+  assert.equal(await readFile(path.join(alternate, 'remove.md'), 'utf8'), '将删除');
+  assert.deepEqual(await readFile(path.join(dirtyWork, '.git', 'index')), index);
+  assert.deepEqual(await readFile(path.join(alternate, 'extra.bin')), Buffer.from([0, 100, 27]));
+
+  await writeFile(path.join(alternate, 'notes.md'), '对方的新讲义');
+  await writeFile(path.join(alternate, 'extra.bin'), Buffer.from([0, 120, 29]));
+  await writeFile(path.join(dirtyWork, 'notes.md'), '本地的新讲义');
+  const dirtyReturn = await api('POST', '/preview', { engine: 'antigravity', project: pick.record.target.id, notes: '交回两个文件',
+    selection: ['work/notes.md', 'work/extra.bin'] });
+  await send(dirtyReturn.record);
+  const dirtyReview = await detail(dirtyReturn.record);
+  assert.equal(dirtyReview.review.changes.find((item) => item.path === 'work/notes.md').operation, 'conflict');
+  const conflictText = await api('GET', '/' + dirtyReturn.record.id + '/file?path=work%2Fnotes.md');
+  assert.deepEqual(conflictText, { text: '对方的新讲义', target: '本地的新讲义' });
+  await api('POST', '/' + dirtyReturn.record.id + '/accept', { engine: 'palm', targetVersion: dirtyReview.review.targetVersion,
+    paths: ['work/extra.bin'] });
+  assert.deepEqual(await readFile(path.join(dirtyWork, 'extra.bin')), Buffer.from([0, 120, 29]));
+  assert.deepEqual(await readFile(path.join(dirtyWork, '.git', 'index')), index);
+  assert.equal(await readFile(path.join(dirtyWork, 'notes.md'), 'utf8'), '本地的新讲义');
+  assert.equal(await readFile(path.join(alternate, 'notes.md'), 'utf8'), '对方的新讲义');
+  assert.equal(await stat(path.join(dirtyWork, 'remove.md')).catch(() => null), null);
+  await writeFile(path.join(dirtyWork, '.env'), '合入后新增本地文件');
+  await api('POST', '/' + dirtyReturn.record.id + '/restore', { engine: 'palm' }, 409);
+  assert.equal(await readFile(path.join(dirtyWork, '.env'), 'utf8'), '合入后新增本地文件');
+  await rm(path.join(dirtyWork, '.env'));
+  assert.equal((await api('POST', '/' + dirtyReturn.record.id + '/restore', { engine: 'palm' })).record.state, 'restored');
+  assert.equal((await api('POST', '/' + dirtyReturn.record.id + '/restore', { engine: 'palm' })).record.state, 'restored');
+  assert.deepEqual(await readFile(path.join(dirtyWork, 'extra.bin')), Buffer.from([0, 100, 27]));
+  assert.deepEqual(await readFile(path.join(dirtyWork, '.git', 'index')), index);
+  console.log('Handoff passed: both ways, restart, conflicts, clean shallow Git, selective dirty Git, partial apply, preserved index and guarded restore.');
 } finally {
   if (server) await server.close();
   if (ag && ag.exitCode === null) {
