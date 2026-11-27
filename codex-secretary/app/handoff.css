@@ -76,6 +76,15 @@
 .handoff-choices { width: 100%; min-width: 0; max-height: 28dvh; overflow: auto; }
 .handoff-choices legend, .handoff-versions h4 { font-weight: 650; }
 .handoff-choices label { display: flex; min-height: 44px; gap: 8px; align-items: center; }
+.handoff-inventory { min-width: 0; width: 100%; display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-control); }
+.handoff-inventory header { display: grid; gap: 3px; }
+.handoff-inventory header p { color: var(--muted); font-variant-numeric: tabular-nums; }
+.handoff-inventory-files { display: grid; gap: 12px; max-height: min(37dvh, 320px); overflow: auto; }
+.handoff-inventory-files .handoff-choices { max-height: none; overflow: visible; }
+.handoff-inventory-files .handoff-inventory-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; font-weight: 500; border-bottom: 1px solid var(--line); }
+.handoff-inventory-row small { display: block; color: var(--muted); font-size: 12px; }
+.handoff-inventory-row > small { white-space: nowrap; }
+.handoff-compose > .handoff-actions { justify-content: flex-start; }
 .handoff-versions { display: grid; gap: 10px; min-width: 0; }
 @media (min-width: 600px) {
   .handoff-versions { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }

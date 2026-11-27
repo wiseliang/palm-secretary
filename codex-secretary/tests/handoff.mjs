@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { getegid } from 'node:process';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -194,6 +194,14 @@ try {
   const index = await readFile(path.join(dirtyWork, '.git', 'index'));
   const choices = await api('POST', '/choices', { engine: 'palm', project: dirtySource.id });
   assert.deepEqual(choices.files.map((item) => item.path), ['work/extra.bin', 'work/notes.md', 'work/other.md', 'work/remove.md']);
+  const gitInventory = await api('POST', '/inventory', { engine: 'palm', project: dirtySource.id });
+  assert.ok(gitInventory.gitDirty && gitInventory.bundleSize > 0);
+  assert.ok(gitInventory.files.every((item) => item.locked));
+  assert.equal(gitInventory.edits.find((item) => item.path === 'work/remove.md').size, null);
+  const gitDraft = await api('POST', '/preview', { engine: 'palm', project: dirtySource.id, notes: '预检版本包',
+    selection: [], excluded: [] });
+  assert.equal(gitDraft.record.bundleSize, gitInventory.bundleSize);
+  assert.equal(gitDraft.record.size, gitInventory.bundleSize + gitInventory.files.reduce((sum, item) => sum + item.size, 0));
   const pick = await api('POST', '/preview', { engine: 'palm', project: dirtySource.id, notes: '只带两个文件',
     selection: ['work/notes.md', 'work/extra.bin'] });
   await send(pick.record);
@@ -300,6 +308,39 @@ with sqlite3.connect(sys.argv[1]) as db:
   const exact = await agWeb('GET', `/tasks?project=${reverseSource.id}&task=${agFailure}`);
   assert.deepEqual(exact.tasks.map((task) => task.id), [agFailure]);
   assert.equal(exact.tasks[0].status, 'failed');
+  const largeSource = await projects.createProject('预检大附件');
+  const sourceFolder = projects.projectRoot(largeSource.id);
+  const largeName = 'inbox/大附件.bin';
+  const updatedName = 'outbox/摘要.txt';
+  await writeFile(path.join(sourceFolder, largeName), '');
+  await truncate(path.join(sourceFolder, largeName), 33 * 1024 ** 2);
+  await writeFile(path.join(sourceFolder, 'inbox', '共同材料.txt'), '旧材料');
+  await writeFile(path.join(sourceFolder, updatedName), '第一版');
+  await writeFile(path.join(sourceFolder, '.env'), 'fixture secret');
+  const inventory = await api('POST', '/inventory', { engine: 'palm', project: largeSource.id });
+  assert.equal(inventory.files.find((item) => item.path === largeName).size, 33 * 1024 ** 2);
+  assert.ok(inventory.omitted.some((item) => item.path === 'work/.env' && item.reason.includes('受保护')));
+  const fromPalm = { engine: 'palm', project: largeSource.id, notes: '先交接小文件' };
+  await api('POST', '/preview', { ...fromPalm, excluded: [] }, 409);
+  const preflight = await api('POST', '/preview', { ...fromPalm, excluded: [largeName] });
+  assert.equal(preflight.record.fileCount, 2);
+  await send(preflight.record);
+  await accept(preflight.record, null);
+  const destination = path.join(root, preflight.record.target.id);
+  assert.equal(await stat(path.join(destination, largeName)).catch(() => null), null);
+  assert.equal(await readFile(path.join(destination, updatedName), 'utf8'), '第一版');
+  await writeFile(path.join(destination, updatedName), '第二版');
+  await writeFile(path.join(destination, 'inbox', '共同材料.txt'), '接收侧还有修改');
+  const reverseInventory = await api('POST', '/inventory', { engine: 'antigravity', project: preflight.record.target.id });
+  assert.equal(reverseInventory.files.length, 2);
+  const preflightBack = await api('POST', '/preview', { engine: 'antigravity', project: preflight.record.target.id,
+    notes: '仅交回摘要', excluded: ['inbox/共同材料.txt'] });
+  assert.deepEqual(preflightBack.review.changes.map((entry) => entry.path), [updatedName]);
+  await send(preflightBack.record);
+  await accept(preflightBack.record, preflightBack.review.targetVersion);
+  assert.equal(await readFile(path.join(sourceFolder, 'inbox', '共同材料.txt'), 'utf8'), '旧材料');
+  assert.equal((await stat(path.join(sourceFolder, largeName))).size, 33 * 1024 ** 2);
+  assert.equal(await readFile(path.join(sourceFolder, updatedName), 'utf8'), '第二版');
   await server.close();
   await start();
   assert.ok(!(await listAttention()).some((item) => [failure, agFailure].includes(item.id)));
@@ -307,6 +348,7 @@ with sqlite3.connect(sys.argv[1]) as db:
   assert.equal((await api('GET', `?engine=antigravity&project=${reverseSource.id}&task=${agTaskId}`)).items[0].report.outcome, 'passed');
   console.log('Manual reviews passed: both ways, completed-task validation, independent copies, report publication, version drift and restart.');
   console.log('Attention list passed: owner access, handoff and review transitions, exact-task lookup and persisted failure dismissals.');
+  console.log('Preflight passed: Git bundle accounting, oversized attachment removal, both directions and exclusion preservation.');
   console.log('Handoff passed: both ways, restart, conflicts, clean shallow Git, selective dirty Git, partial apply, preserved index and guarded restore.');
 } finally {
   if (server) await server.close();

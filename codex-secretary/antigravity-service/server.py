@@ -1365,8 +1365,12 @@ class HandoffHandler(Handler):
                         raise PublicError("只能从已完成的任务发起复核。", 409)
                     return self.send_json({"id": task["id"], "title": task["title"],
                                            "outputs": ["outbox/" + name for name in json.loads(task["results"])[:20]]})
-                if action == "snapshot":
-                    value = snapshot(root, workdir, body.get("data") is True, body.get("selection"))
+                if action in {"snapshot", "inventory"}:
+                    value = snapshot(root, workdir, body.get("data") is True, body.get("selection"),
+                                     excluded=body.get("excluded"), inventory=action == "inventory",
+                                     target=body.get("target") is True)
+                    if action == "inventory":
+                        return self.send_json(value)
                     if body.get("data") is not True:
                         recent = query("""
                             SELECT substr(t.prompt,1,140) AS title FROM turns t JOIN chats c ON c.id=t.chat_id

@@ -15,6 +15,7 @@ import tempfile
 
 MAX_BYTES = 32 * 1024 ** 2
 MAX_FILES = 500
+MAX_INVENTORY = 1200
 MAX_WIRE = 46 * 1024 ** 2
 MIN_FREE = 4 * 1024 ** 3
 RESERVED = {".git", ".palm", ".palm-handoff", ".codex", ".gemini", ".antigravity", ".ssh",
@@ -60,13 +61,14 @@ def directory(root, workdir):
     return current
 
 
-def git(root, *args, allowed=(0,)):
+def git(root, *args, allowed=(0,), file_limit=None, output=subprocess.PIPE):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
                GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(["/usr/bin/git", "-C", str(root), "-c", f"safe.directory={root}",
+    limit = ["/usr/bin/prlimit", f"--fsize={file_limit}", "--"] if file_limit else []
+    result = subprocess.run([*limit, "/usr/bin/git", "-C", str(root), "-c", f"safe.directory={root}",
                              "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
-                            env=env, capture_output=True, timeout=22)
+                            env=env, stdout=output, stderr=subprocess.PIPE, timeout=22)
     if result.returncode not in allowed:
         raise HandoffError("Git 无法核对或恢复这个版本。请先检查仓库状态。")
     return result.stdout, result.returncode
@@ -184,29 +186,61 @@ def manifest_version(manifest):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def snapshot(root, workdir=None, include_data=False, selection=None):
+@contextlib.contextmanager
+def git_bundle(cwd, repository):
+    with tempfile.TemporaryDirectory() as scratch:
+        location = Path(scratch) / "repository.bundle"
+        ceiling = MAX_BYTES + 1
+        with location.open("wb") as stream:
+            try:
+                git(cwd, "bundle", "create", "-", "HEAD", file_limit=ceiling, output=stream)
+            except HandoffError:
+                if os.fstat(stream.fileno()).st_size != ceiling:
+                    raise
+        if git(cwd, "rev-parse", "--verify", "HEAD")[0].decode().strip() != repository["head"]:
+            raise HandoffError("Git 版本刚刚发生变化，请重新预览。")
+        yield location
+
+
+def snapshot(root, workdir=None, include_data=False, selection=None, excluded=None, inventory=False, target=False):
     if root.is_symlink() or not root.is_dir():
         raise HandoffError("项目文件夹不可用。")
     cwd = directory(root, workdir)
     if not cwd.is_dir():
         raise HandoffError("该项目的工作目录不存在。")
-    repository, tracked, committed, dirty, omitted = git_files(cwd, root, selection)
+    repository, tracked, committed, dirty, omitted = git_files(cwd, root, "all" if inventory else selection)
+    git_dirty = bool(dirty or omitted)
     if selection == "choices":
         return {"git": repository, "dirty": [{"path": "work/" + name, "operation": op}
                 for name, op in sorted(dirty.items())], "omitted": sorted(omitted)}
-    files, payload = {}, {}
+    excluded_paths = set(excluded or [])
+    for name in excluded_paths:
+        file_path(name)
+    if repository and any(name.startswith("work/") for name in excluded_paths):
+        raise HandoffError("已提交的 Git 文件只能随版本整体转交。")
+    files, payload, items = {}, {}, {}
+    reasons = {name: "受保护、符号链接或不支持的路径" for name in omitted}
+    maximum = 128 * 1024 ** 2 if target else MAX_BYTES
     total = 0
 
     def add(section, name, source=None, executable=None, obj=None):
         nonlocal total
         key = f"{section}/{name}"
         file_path(key)
-        if len(files) >= MAX_FILES:
+        if key in excluded_paths:
+            return
+        if inventory:
+            size = int(git(cwd, "cat-file", "-s", obj)[0]) if obj is not None else source.lstat().st_size
+            items[key] = {"path": key, "size": size, "locked": section == "work" and repository is not None}
+            if len(items) > MAX_INVENTORY:
+                raise HandoffError("候选文件超过 1200 项，请先缩小项目范围。")
+            return
+        if len(files) >= (MAX_INVENTORY if target else MAX_FILES):
             raise HandoffError("本次接替超过 500 个文件上限。")
         if obj is None:
-            data, mode = read_project_file(root, source, MAX_BYTES - total)
+            data, mode = read_project_file(root, source, maximum - total)
         else:
-            if int(git(cwd, "cat-file", "-s", obj)[0]) > MAX_BYTES - total:
+            if int(git(cwd, "cat-file", "-s", obj)[0]) > maximum - total:
                 raise HandoffError("本次接替超过 32 MiB 上限。")
             data, mode = git(cwd, "cat-file", "blob", obj)[0], False
         total += len(data)
@@ -222,11 +256,20 @@ def snapshot(root, workdir=None, include_data=False, selection=None):
             return
         for entry in sorted(base.iterdir()):
             relative = prefix + entry.name
+            key = f"{section}/{relative}"
+            if key in excluded_paths:
+                continue
             if section == "work" and base == root and entry.name in {"inbox", "outbox", "AGENTS.md"}:
                 continue
             if forbidden(entry.name) or entry.is_symlink():
-                if entry.name not in {".palm-handoff"} and len(omitted) < 40:
-                    omitted.append(f"{section}/{relative}")
+                if entry.name == ".palm-handoff":
+                    continue
+                if inventory or excluded is not None:
+                    if len(omitted) >= MAX_INVENTORY:
+                        raise HandoffError("省略路径超过 1200 项，请先缩小项目范围。")
+                if inventory or excluded is not None or len(omitted) < 40:
+                    omitted.append(key)
+                    reasons[key] = "符号链接" if entry.is_symlink() else "受保护或临时路径"
                 continue
             file_path(f"{section}/{relative}")
             if entry.is_dir():
@@ -242,11 +285,11 @@ def snapshot(root, workdir=None, include_data=False, selection=None):
         if isinstance(selection, list) and selection:
             raise HandoffError("非 Git 项目没有可单独转交的未提交文件。")
         walk("work", cwd)
-    elif selection is None:
+    elif selection is None and not inventory:
         for name, executable in tracked.items():
             add("work", name, cwd / name, executable)
     else:
-        chosen = set(dirty) if selection == "all" else {name.removeprefix("work/") for name in selection}
+        chosen = set() if inventory else set(dirty) if selection == "all" else {name.removeprefix("work/") for name in selection}
         if not chosen <= dirty.keys():
             raise HandoffError("所选改动已变化，请重新读取未提交文件。")
         for name in sorted(committed.keys() | chosen):
@@ -257,22 +300,41 @@ def snapshot(root, workdir=None, include_data=False, selection=None):
                 obj, executable = committed[name]
                 add("work", name, executable=executable, obj=obj)
 
+    if inventory:
+        variants = []
+        for name, operation in sorted(dirty.items()):
+            candidate = cwd / name
+            key = "work/" + name
+            size = None if operation == "delete" else candidate.lstat().st_size
+            variants.append({"path": key, "operation": operation, "size": size})
+        bundle_size = 0
+        if repository:
+            with git_bundle(cwd, repository) as bundle:
+                bundle_size = bundle.stat().st_size
+        return {"files": list(items.values()), "edits": variants, "git": repository["head"] if repository else None, "gitDirty": git_dirty,
+                "omitted": [{"path": name, "reason": reasons[name]} for name in sorted(reasons)],
+                "bundleSize": bundle_size, "maxBytes": MAX_BYTES, "maxFiles": MAX_FILES}
+
     result = {"files": files, "git": repository, "omitted": sorted(omitted), "size": total}
     if selection is not None:
         result["dirty"] = [{"path": "work/" + name, "operation": op} for name, op in sorted(dirty.items())] if selection == "all" else []
         result["overlay"] = ["work/" + name for name in sorted(chosen)] if tracked is not None else []
     result["version"] = manifest_version(result)
-    if not include_data:
+    if not include_data and excluded is None:
         return result
     bundle = None
     if repository:
-        with tempfile.TemporaryDirectory() as scratch:
-            location = Path(scratch) / "repository.bundle"
-            git(cwd, "bundle", "create", str(location), "HEAD")
-            if git(cwd, "rev-parse", "--verify", "HEAD")[0].decode().strip() != repository["head"]:
-                raise HandoffError("Git 版本刚刚发生变化，请重新预览。")
-            data, _ = read_regular(location, MAX_BYTES - total)
-            bundle = {"data": base64.b64encode(data).decode("ascii"), "hash": hashlib.sha256(data).hexdigest()}
+        with git_bundle(cwd, repository) as location:
+            bundle_size = location.stat().st_size
+            if bundle_size + total > MAX_BYTES:
+                raise HandoffError("文件和 Git 版本包合计超过 32 MiB，请调整后重新预检。")
+            if include_data:
+                data, _ = read_regular(location, MAX_BYTES - total)
+                bundle = {"data": base64.b64encode(data).decode("ascii"), "hash": hashlib.sha256(data).hexdigest()}
+            if excluded is not None:
+                result["bundleSize"] = bundle_size
+    if not include_data:
+        return result
     return {"manifest": result, "files": payload, "bundle": bundle}
 
 
@@ -464,7 +526,7 @@ def install(root, workdir, body, group=False):
     if root.exists() == creating or root.is_symlink():
         raise HandoffError("目标项目版本已变化，请重新核对交接。")
     if not creating:
-        old = snapshot(root, workdir, selection=target_scan)
+        old = snapshot(root, workdir, selection=target_scan, target=body.get("preflight") is True)
         if old["version"] != body["targetVersion"]:
             raise HandoffError("目标项目文件已变化，请重新核对差异。")
     if shutil.disk_usage(root.parent).free < MIN_FREE + 128 * 1024 ** 2:
@@ -513,7 +575,7 @@ def install(root, workdir, body, group=False):
                 dest.unlink()
             dest.write_bytes(base64.b64decode(package["files"][name], validate=True))
             dest.chmod((0o660 if group else 0o600) | ((0o110 if group else 0o100) if entry["executable"] else 0))
-        actual = snapshot(staged, workdir, selection=target_scan)
+        actual = snapshot(staged, workdir, selection=target_scan, target=body.get("preflight") is True)
         if any(actual["files"].get(name) != incoming["files"].get(name) for name in requested):
             raise HandoffError("暂存文件与交接清单不一致，原项目仍可继续使用。")
         marker = staged / ".palm-handoff"
@@ -527,7 +589,7 @@ def install(root, workdir, body, group=False):
         if creating:
             os.rename(staged, root)
         else:
-            if snapshot(root, workdir, selection=target_scan)["version"] != body["targetVersion"]:
+            if snapshot(root, workdir, selection=target_scan, target=body.get("preflight") is True)["version"] != body["targetVersion"]:
                 raise HandoffError("目标项目文件刚刚发生变化，请重新核对差异。")
             exchange(root, staged)
         fd = os.open(root.parent, os.O_DIRECTORY)
@@ -540,8 +602,9 @@ def install(root, workdir, body, group=False):
 def local_command(body):
     root = Path(body["root"])
     action = body["action"]
-    if action == "snapshot":
-        return snapshot(root, body.get("workdir"), body.get("data", False), body.get("selection"))
+    if action in {"snapshot", "inventory"}:
+        return snapshot(root, body.get("workdir"), body.get("data", False), body.get("selection"),
+                        excluded=body.get("excluded"), inventory=action == "inventory", target=body.get("target") is True)
     if action == "receipt":
         return {"applied": root.is_dir() and receipt(root, body["id"])}
     if action == "install":

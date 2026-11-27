@@ -15,10 +15,34 @@ export type HandoffRecord = {
   source: ProjectRef; target: ProjectRef; existing: boolean; notes: string; recent: string[];
   size: number; git: string | null; omitted: string[]; chat?: string; recovery?: boolean; selectable?: boolean;
   task?: ReviewTask; report?: Report; version?: string;
+  fileCount?: number; bundleSize?: number; excluded?: string[];
 };
 type Change = { path: string; operation: 'add' | 'update' | 'delete' | 'conflict'; size?: number };
 type Review = { changes: Change[]; gitChange: boolean; gitConflict: boolean; targetVersion: string | null };
 type Detail = { record: HandoffRecord; review?: Review | null; reviewError?: string; versionStatus?: 'same' | 'changed' | 'unknown' };
+type Inventory = {
+  files: { path: string; size: number; locked: boolean }[];
+  edits: { path: string; size: number | null; operation: 'add' | 'update' | 'delete' }[];
+  omitted: { path: string; reason: string }[];
+  git: string | null; gitDirty: boolean; bundleSize: number; maxBytes: number; maxFiles: number;
+};
+
+const fileSections = { inbox: '附件', outbox: '成果', work: '工作区文件' };
+
+function fileSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / 1024 ** 2).toFixed(2) + ' MiB';
+}
+
+function inventoryTotal(inventory: Inventory, excluded: string[], edits: string[]) {
+  const files = new Map(inventory.files.filter(({ path }) => !excluded.includes(path)).map(({ path, size }) => [path, size]));
+  for (const edit of inventory.edits) if (edits.includes(edit.path)) {
+    if (edit.size === null) files.delete(edit.path);
+    else files.set(edit.path, edit.size);
+  }
+  return { count: files.size, bytes: inventory.bundleSize + [...files.values()].reduce((sum, size) => sum + size, 0) };
+}
 
 function selectedPaths(value: Detail) {
   return value.record.existing && value.review && !value.review.gitChange && value.review.changes.length
@@ -78,7 +102,8 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
   const [records, setRecords] = useState<HandoffRecord[]>([]);
   const [detail, setDetail] = useState<Detail>();
   const [preview, setPreview] = useState<{ path: string; text: string | null; target?: string | null }>();
-  const [choices, setChoices] = useState<Change[]>();
+  const [scanned, setScanned] = useState<{ project: string; inventory: Inventory }>();
+  const [excluded, setExcluded] = useState<string[]>([]);
   const [sourcePaths, setSourcePaths] = useState<string[]>([]);
   const [targetPaths, setTargetPaths] = useState<string[]>();
   const [confirmRestore, setConfirmRestore] = useState(false);
@@ -90,6 +115,10 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
   const notesId = useId();
   const reportId = useId();
   const destination = engine === 'palm' ? 'antigravity' : 'palm';
+  const inventory = scanned && scanned.project === project ? scanned.inventory : undefined;
+  const total = inventory && inventoryTotal(inventory, excluded, sourcePaths);
+  const overSize = Boolean(total && inventory && total.bytes > inventory.maxBytes);
+  const overCount = Boolean(total && inventory && total.count > inventory.maxFiles);
   const query = '?' + new URLSearchParams({ engine, ...(reviewTask && project ? { task: reviewTask.id, project } : {}) });
 
   useEffect(() => {
@@ -141,7 +170,17 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
     if (!project || !notes.trim()) return;
     void work(async () => {
       setPreview(undefined);
-      setDetail(await request<Detail>('/preview', { engine, project, notes, task: reviewTask?.id, selection: choices ? sourcePaths : undefined }));
+      if (!inventory) {
+        const result = await request<Inventory>('/inventory', { engine, project });
+        setScanned({ project, inventory: result });
+        setExcluded([]);
+        setSourcePaths([]);
+        return;
+      }
+      if (overSize || overCount) return;
+      setDetail(await request<Detail>('/preview', {
+        engine, project, notes, task: reviewTask?.id, excluded, selection: inventory.gitDirty ? sourcePaths : undefined,
+      }));
     });
   }
 
@@ -218,6 +257,10 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
         </ul></dd></>}
         {detail.record.git && <><dt>Git 提交</dt><dd><code>{detail.record.git.slice(0, 12)}</code><span> 包含该提交可达的历史</span></dd></>}
       </dl>
+      {detail.record.excluded && <p className="handoff-muted">
+        {detail.record.fileCount} 个文件 · {fileSize(detail.record.size)}
+        {detail.record.bundleSize ? `（含 Git 版本包 ${fileSize(detail.record.bundleSize)}）` : ''}
+      </p>}
       {plan && <div className="handoff-diff">
         <h3>{detail.record.existing ? '相对接收项目的差异' : '将带过去的文件'}</h3>
         {(plan.gitConflict || hasConflicts) && <p className="handoff-error" role="status">
@@ -265,6 +308,9 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
       {!!detail.record.omitted.length && <details className="handoff-omitted"><summary>未纳入快照的路径</summary>
         <ul>{detail.record.omitted.map((name) => <li key={name}>{name}</li>)}</ul>
       </details>}
+      {!!detail.record.excluded?.length && <details className="handoff-omitted"><summary>手动排除 {detail.record.excluded.length} 项</summary>
+        <ul>{detail.record.excluded.map((name) => <li key={name}>{name}</li>)}</ul>
+      </details>}
       <div className="handoff-actions">
         <button className="handoff-action" disabled={busy} type="button" onClick={() => { setDetail(undefined); setPreview(undefined); setError(''); }}>返回</button>
         {detail.record.state === 'draft' && <button className="handoff-action handoff-primary" type="button" disabled={busy}
@@ -293,22 +339,59 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
         <textarea id={notesId} rows={4} required maxLength={3000} value={notes}
           placeholder={reviewTask ? '例如：请检查边界条件，并核对测试覆盖。' : '例如：提纲已完成。请补充两个课堂案例，最后保存正式讲义。'}
           onChange={(event) => setNotes(event.target.value)} />
-        <button type="button" className="handoff-action" disabled={busy} onClick={() => void work(async () => {
-          const result = await request<{ files: Change[]; git: string | null }>('/choices', { engine, project });
-          setChoices(result.git ? result.files : undefined);
-          setSourcePaths([]);
-          if (!result.git) setError('当前项目是普通文件项目，可直接预览转交。');
-        })}>选择未提交改动</button>
-        {choices && <fieldset className="handoff-choices"><legend>要转交的 Git 工作区文件</legend>
-          {choices.length === 0 && <p className="handoff-muted">没有可选的未提交文件。</p>}
-          {choices.map((change) => <label key={change.path}><input type="checkbox" checked={sourcePaths.includes(change.path)}
-            onChange={(event) => setSourcePaths(choose(sourcePaths, change.path, event.target.checked))} />
-            <span>{changes[change.operation]} · {change.path.replace(/^work\//, '')}</span></label>)}
-        </fieldset>}
-        <p className="handoff-muted">每次最多 500 个文件，共 32 MiB。已暂存文件按工作区内容传递。</p>
-        <button type="submit" className="handoff-action handoff-primary" disabled={!notes.trim() || busy}>
-          <ArrowsLeftRight size={17} aria-hidden />{busy ? '正在读取项目…' : reviewTask ? '预览复核副本' : `预览转交给${names[destination]}`}
-        </button>
+        {inventory && total && <section className="handoff-inventory" aria-label="接替文件预检">
+          <header><h3>接替文件预检</h3>
+            <p aria-live="polite">{total.count} / {inventory.maxFiles} 个文件 · {fileSize(total.bytes)} / {fileSize(inventory.maxBytes)}</p>
+          </header>
+          {inventory.git && <p className="handoff-muted">
+            Git 版本包 {inventory.bundleSize > inventory.maxBytes ? `超过 ${fileSize(inventory.maxBytes)}` : fileSize(inventory.bundleSize)}，已提交文件随版本整体转交。
+          </p>}
+          {(overSize || overCount) && <p className="handoff-error" role="status">
+            {inventory.bundleSize > inventory.maxBytes ? 'Git 版本包已经超限，请先精简仓库版本或历史。' :
+              `本次${overSize && overCount ? '文件大小和数量' : overSize ? '合计大小' : '文件数量'}超限。请减少勾选的文件或 Git 改动。`}
+          </p>}
+          {!!(inventory.files.length || inventory.edits.length) && <div className="handoff-inventory-files">
+            {(Object.entries(fileSections)).map(([section, title]) => {
+              const files = inventory.files.filter(({ path }) => path.startsWith(section + '/'));
+              if (!files.length) return null;
+              return <fieldset className="handoff-choices" key={section}><legend>{title}</legend>
+                {files.map((file) => <label className="handoff-inventory-row" key={file.path}>
+                  <input type="checkbox" checked={!excluded.includes(file.path)} disabled={file.locked || busy}
+                    onChange={(event) => setExcluded(choose(excluded, file.path, !event.target.checked))} />
+                  <span>{file.path.slice(section.length + 1)}
+                    {file.size > inventory.maxBytes && <small>单个文件超出快照上限</small>}
+                  </span><small>{fileSize(file.size)}</small>
+                </label>)}
+              </fieldset>;
+            })}
+            {!!inventory.edits.length && <fieldset className="handoff-choices"><legend>附带未提交的 Git 改动</legend>
+              {inventory.edits.map((change) => <label className="handoff-inventory-row" key={change.path}>
+                <input type="checkbox" checked={sourcePaths.includes(change.path)} disabled={busy}
+                  onChange={(event) => setSourcePaths(choose(sourcePaths, change.path, event.target.checked))} />
+                <span>{changes[change.operation]} · {change.path.slice(5)}
+                  {change.size !== null && change.size > inventory.maxBytes && <small>单个文件超出快照上限</small>}
+                </span><small>{change.size === null ? '删除' : fileSize(change.size)}</small>
+              </label>)}
+            </fieldset>}
+          </div>}
+          {!inventory.files.length && !inventory.edits.length && <p className="handoff-muted">项目暂无可转交的文件。</p>}
+          {!!inventory.omitted.length && <details className="handoff-omitted"><summary>按规则省略 {inventory.omitted.length} 项</summary>
+            <ul>{inventory.omitted.map(({ path, reason }) => <li key={path}>{path} · {reason}</li>)}</ul>
+          </details>}
+        </section>}
+        <div className="handoff-actions">
+          {inventory && <button type="button" className="handoff-action" disabled={busy}
+            onClick={() => void work(async () => {
+              const result = await request<Inventory>('/inventory', { engine, project });
+              setScanned({ project, inventory: result });
+              setExcluded((paths) => paths.filter((path) => result.files.some((file) => file.path === path && !file.locked)));
+              setSourcePaths((paths) => paths.filter((path) => result.edits.some((edit) => edit.path === path)));
+            })}>重读文件清单</button>}
+          <button type="submit" className="handoff-action handoff-primary" disabled={!notes.trim() || busy || overSize || overCount}>
+            <ArrowsLeftRight size={17} aria-hidden />{busy ? '正在读取项目…' : !inventory ? '检查转交文件' :
+              reviewTask ? '预览复核副本' : `预览转交给${names[destination]}`}
+          </button>
+        </div>
       </form> : <p className="handoff-muted">先选择一个项目，再转交。</p> : <>
       {!list.length && <p className="handoff-muted">{busy ? '正在读取…' : tab === 'inbox' ? '暂无待接手项目。' : '暂无接替记录。'}</p>}
       <ul className="handoff-records">{list.map((record) => <li key={record.id}>
