@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
 from handoff_files import HandoffError, MAX_WIRE, TOKEN, WORKSPACE_GUIDE, install, preview_text, receipt, restore, snapshot
+from uploads import AttachmentUploads, CHUNK_SIZE, UploadError
 
 ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
@@ -57,6 +58,7 @@ login = None
 engine_result = None
 conversation_checking = False
 db = None
+uploads = None
 active_uploads = {}
 
 
@@ -1075,6 +1077,7 @@ def state_view(project_id, chat_id, turn_id=None):
             SELECT count(*) AS total FROM turns t JOIN chats c ON t.chat_id=c.id
             WHERE c.project_id=? AND t.needs_review=1
         """, (project_id,))[0]["total"] if project_id else 0
+        pending_uploads = uploads.list(project_id) if project_id else []
         pending = running["permission"] if running and running["chat"] == chat_id else None
         permission_view = {key: pending[key] for key in ("id", "options", "title")} if pending and not pending["choice"] else None
         return {
@@ -1082,6 +1085,7 @@ def state_view(project_id, chat_id, turn_id=None):
             "chats": chats, "chatId": chat_id, "turns": turns,
             "focusedTurn": turn_id if anchor else None, "reviewCount": review_count,
             "inbox": file_list(project_id, "inbox") if project_id else [],
+            "uploads": pending_uploads,
             "outbox": file_list(project_id, "outbox") if project_id else [],
             "active": {"id": running["id"], "chat": running["chat"]} if running else None,
             "permission": permission_view,
@@ -1202,12 +1206,35 @@ class Handler(BaseHTTPRequestHandler):
                     raise PublicError("请先连接 Google 账号。", 409)
                 return self.send_json(usage_snapshot(Wire, force=params.get("refresh") == "1"))
         else:
+            if path == "/api/antigravity/uploads/chunk":
+                length = self.length()
+                if self.headers.get_content_type() != "application/octet-stream":
+                    raise PublicError("分片格式无效。", 415)
+                if length is None or not 1 <= length <= CHUNK_SIZE:
+                    raise PublicError("分片大小无效。", 413)
+                offset = self.headers.get("X-Upload-Offset", "")
+                if not re.fullmatch(r"[0-9]{1,9}", offset):
+                    raise PublicError("缺少有效的分片位置。")
+                self.connection.settimeout(100)
+                project_id = params.get("project")
+                with upload_guard(project_id):
+                    data = self.rfile.read(length)
+                    if len(data) != length:
+                        raise PublicError("分片上传中断，请继续上传。")
+                    return self.send_json(uploads.append(project_id, params.get("id"), int(offset), data))
             if path == "/api/antigravity/upload":
                 if self.headers.get_content_type() != "application/octet-stream":
                     raise PublicError("文件上传格式无效。", 415)
                 result = save_upload(params.get("project"), params.get("name"), self.rfile, self.length())
                 return self.send_json(result, 201)
             body = self.body()
+            if path == "/api/antigravity/uploads/open":
+                return self.send_json(uploads.open(body.get("project"), body))
+            if path == "/api/antigravity/uploads/complete":
+                with upload_guard(body.get("project")):
+                    return self.send_json(uploads.complete(body.get("project"), body.get("id")))
+            if path == "/api/antigravity/uploads/cancel":
+                return self.send_json(uploads.cancel(body.get("project"), body.get("id")))
             if path == "/api/antigravity/projects":
                 return self.send_json(create_project(body.get("name")), 201)
             if path == "/api/antigravity/chats":
@@ -1249,7 +1276,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_route(self, mutate):
         try:
             self.route(mutate)
-        except PublicError as error:
+        except (PublicError, UploadError) as error:
             self.send_json({"error": str(error)}, error.status)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -1361,9 +1388,12 @@ class HandoffHandler(Handler):
 
 def main():
     import grp
+    global uploads
 
     logging.basicConfig(level=logging.INFO)
     initialize_db()
+    uploads = AttachmentUploads(db, lock, WORK, file_folder, writable, require_space, name_ok)
+    uploads.initialize()
     WEB_SOCKET.unlink(missing_ok=True)
     with UnixHTTP(str(WEB_SOCKET), Handler) as service:
         group_name = os.environ.get("PALM_AGY_WEB_GROUP", "www-data")

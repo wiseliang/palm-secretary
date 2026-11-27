@@ -6,6 +6,8 @@ export type ConversationTest = { ok: boolean; model: string | null; code: Failur
 export type Project = { id: string; name: string; archived?: number; model?: string | null };
 export type Chat = { id: string; title: string; updated: number; archived?: number };
 export type FileItem = { name: string; size: number };
+export type PendingUpload = { id: string; name: string; size: number; received: number; complete: boolean };
+export type UploadProgress = { name: string; received: number; size: number; preparing?: boolean };
 export type Turn = {
   id: string;
   prompt: string;
@@ -30,6 +32,7 @@ export type Snapshot = {
   chatId: string | null;
   turns: Turn[];
   inbox: FileItem[];
+  uploads?: PendingUpload[];
   outbox: FileItem[];
   active: { id: string; chat: string } | null;
   permission: Approval | null;
@@ -80,12 +83,62 @@ function fileUrl(project: string, name: string) {
   return new URLSearchParams({ project, name });
 }
 
-export function upload(project: string, file: File) {
-  return request<FileItem>('upload?' + fileUrl(project, file.name), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: file,
-  });
+export const MAX_UPLOAD_BYTES = 95 * 1024 ** 2;
+const PART_BYTES = 8 * 1024 ** 2;
+const DIRECT_UPLOAD_BYTES = 20 * 1024 ** 2;
+
+export async function upload(project: string, file: File, options: {
+  signal: AbortSignal; resumeId?: string; onProgress: (progress: UploadProgress) => void;
+}) {
+  const { signal, resumeId, onProgress } = options;
+  if (file.size > MAX_UPLOAD_BYTES || file.size === 0) throw new Error('请选择非空文件，单个文件最多 95 MiB。');
+  const progress = (received: number, preparing = false) => onProgress({ name: file.name, size: file.size, received, preparing });
+  const binary = { 'Content-Type': 'application/octet-stream' };
+  try {
+    if (!resumeId && file.size <= DIRECT_UPLOAD_BYTES) {
+      progress(0);
+      const added = await request<FileItem>('upload?' + fileUrl(project, file.name), { method: 'POST', headers: binary, body: file, signal });
+      progress(file.size);
+      return added;
+    }
+    progress(0, true);
+    const hashes: string[] = [];
+    for (let offset = 0; offset < file.size; offset += PART_BYTES) {
+      if (signal.aborted) throw new DOMException('Upload paused', 'AbortError');
+      const bytes = await file.slice(offset, offset + PART_BYTES).arrayBuffer();
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      hashes.push(Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''));
+    }
+    const open = () => request<PendingUpload>('uploads/open', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project, name: file.name, size: file.size, hashes, resumeId }), signal });
+    let session = await open();
+    progress(session.received);
+    let reconnected = false;
+    while (session.received < file.size) {
+      const offset = session.received;
+      try {
+        const next = await request<PendingUpload>('uploads/chunk?' + new URLSearchParams({ project, id: session.id }), {
+          method: 'POST', headers: { ...binary, 'X-Upload-Offset': String(offset) },
+          body: file.slice(offset, offset + PART_BYTES), signal,
+        });
+        if (next.received <= offset || next.received > file.size) throw new Error('分片进度未更新，请继续上传。');
+        session = next;
+      } catch (error) {
+        if (signal.aborted || reconnected || (error instanceof WorkspaceError && error.status < 500 && error.status !== 409)) throw error;
+        reconnected = true;
+        session = await open();
+      }
+      progress(session.received);
+    }
+    if (session.complete) return { name: session.name, size: session.size };
+    return request<FileItem>('uploads/complete', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project, id: session.id }), signal });
+  } catch (error) {
+    if (signal.aborted || error instanceof WorkspaceError) throw error;
+    if (error instanceof TypeError) throw new Error(file.size > DIRECT_UPLOAD_BYTES || resumeId ?
+      '连接中断。恢复后可在附件面板继续上传。' : '连接中断，请重新上传附件。');
+    throw error;
+  }
 }
 
 export function downloadHref(project: string, name: string) {

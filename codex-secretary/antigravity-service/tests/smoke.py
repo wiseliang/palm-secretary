@@ -1,5 +1,6 @@
 """Exercise the web/ACP contract without a real account or production data."""
 import grp
+import hashlib
 import http.client
 import json
 import os
@@ -164,8 +165,8 @@ def main():
 
         process = start_server()
 
-        def request(method, path, body=None, code=200, raw=False, origin=ORIGIN):
-            headers = {"Origin": origin}
+        def request(method, path, body=None, code=200, raw=False, origin=ORIGIN, extra=None):
+            headers = {"Origin": origin, **(extra or {})}
             if body is not None:
                 headers["Content-Type"] = "application/octet-stream" if raw else "application/json"
                 body = body if raw else json.dumps(body).encode()
@@ -270,6 +271,24 @@ def main():
             warning = wait_for(lambda snapshot: not snapshot["active"] and next((item for item in snapshot["turns"]
                 if item["id"] == "d" * 32 and item["status"] == "failed"), None))
             assert warning["failure_code"] == "upstream" and not warning["reply"]
+            part_size = 8 * 1024 ** 2
+            parts = [b"x" * part_size, b"y" * part_size, b"z" * (5 * 1024 ** 2 + 3)]
+            upload_manifest = {"project": project, "name": "大文件.bin", "size": sum(map(len, parts)),
+                               "hashes": [hashlib.sha256(part).hexdigest() for part in parts]}
+            pending_upload = request("POST", "uploads/open", upload_manifest)
+            session = {"project": project, "id": pending_upload["id"]}
+            chunk_path = "uploads/chunk?" + urlencode(session)
+            first_chunk = request("POST", chunk_path, parts[0], raw=True, extra={"X-Upload-Offset": "0"})
+            assert json.loads(first_chunk)["received"] == part_size
+            assert request("POST", chunk_path, parts[0], raw=True, extra={"X-Upload-Offset": "0"}) == first_chunk
+            request("POST", chunk_path, parts[2], raw=True, extra={"X-Upload-Offset": str(part_size * 2)}, code=409)
+            request("POST", chunk_path, parts[0], raw=True, extra={"X-Upload-Offset": str(part_size)}, code=422)
+            request("POST", "uploads/complete", session, code=409)
+            request("POST", "uploads/open", {**upload_manifest, "hashes": list(reversed(upload_manifest["hashes"])),
+                                                "resumeId": session["id"]}, code=409)
+            staged = request("GET", "state")
+            assert staged["uploads"][0]["received"] == part_size
+            assert not any(item["name"] == "大文件.bin" for item in staged["inbox"])
             process.terminate()
             process.wait(timeout=5)
             web.unlink(missing_ok=True)
@@ -283,6 +302,20 @@ def main():
             process = start_server()
             check = request("GET","state")
             assert check["reviewCount"]==1 and check["queued"]==1 and not check["active"]
+            assert check["uploads"][0]["received"] == part_size
+            resumed = request("POST", "uploads/open", {**upload_manifest, "resumeId": session["id"]})
+            assert resumed["received"] == part_size
+            for index in (1, 2):
+                request("POST", chunk_path, parts[index], raw=True, extra={"X-Upload-Offset": str(index * part_size)})
+            assert request("POST", "uploads/complete", session)["size"] == upload_manifest["size"]
+            assert request("POST", "uploads/complete", session)["name"] == "大文件.bin"
+            finished = request("GET", "state")
+            assert not finished["uploads"] and any(item["name"] == "大文件.bin" for item in finished["inbox"])
+            large = "download?" + urlencode({"project": project, "name": "大文件.bin", "kind": "inbox"})
+            assert request("GET", large, raw=True) == b"".join(parts)
+            discard = request("POST", "uploads/open", {**upload_manifest, "name": "取消.bin"})
+            request("POST", "uploads/cancel", {"project": project, "id": discard["id"]})
+            assert not request("GET", "state")["uploads"]
             migrated = next(item for item in check["turns"] if item["id"] == "a" * 32)
             assert migrated["status"] == "failed" and not migrated["reply"] and "当前地区不受支持" in migrated["details"]
             inspection = request("POST","tasks/review",{"id":"6"*32})
@@ -292,7 +325,7 @@ def main():
                 item["id"] == "7" * 32 and item["status"] == "completed" for item in snapshot["turns"]))
             request("POST","files/delete",{"project":project,"kind":"inbox","name":"输入.txt"})
             assert not (work/project/"inbox"/"输入.txt").exists()
-            print("Dialog isolation, OAuth and quota diagnostics, region classifications, attachment recovery and task reconciliation passed.")
+            print("Dialog isolation, OAuth and quota diagnostics, region classifications, resumable uploads, attachment recovery and task reconciliation passed.")
         finally:
             process.terminate()
             process.wait(timeout=5)

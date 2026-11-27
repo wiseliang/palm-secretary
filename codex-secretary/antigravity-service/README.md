@@ -1,8 +1,8 @@
 # Antigravity 服务
 
-React 页面在 app/antigravity 中。Python 网页服务通过受保护的 Unix socket 调用独立运行账号的官方 agy CLI。网页请求使用掌心助理网关的同源登录。配置模板在 deploy 中，安装时按现有服务器的服务账号和路径配置。
+React 页面在 app/antigravity 中。Python 网页服务通过受保护的 Unix socket 调用独立运行账号的官方 agy CLI。网页请求使用掌心助理网关的同源登录。配置模板在 deploy 中，安装时按现有服务器的服务账号和路径配置。修改页面前请阅读 [Antigravity 界面规范](../app/antigravity/DESIGN.md)。
 
-- 将 server.py、provider.py、worker.py 和 usage_terminal.py 安装到 /opt/palm-antigravity/app。
+- 将 server.py、uploads.py、provider.py、worker.py、usage_terminal.py 和 handoff_files.py 安装到 /opt/palm-antigravity/app。
 - 用 requirements.txt 把固定版本的终端依赖安装到 /opt/palm-antigravity/lib，供执行单元的 PYTHONPATH 使用。
 - 按 deploy/web.env.example 设置网页 Origin，并配置执行账号代理、D-Bus 和用户服务。
 - 将 /api/antigravity/ 的代理包含在现有 HTTPS 站点内，该路径需要掌心助理会话。/antigravity 由掌心助理 React 应用提供。
@@ -11,6 +11,10 @@ React 页面在 app/antigravity 中。Python 网页服务通过受保护的 Unix
 - 在本目录运行 python3 tests/smoke.py 和 python3 tests/usage.py。测试使用模拟 ACP 和临时目录。
 
 如需部署者明确授权的服务器管理模式，可将 `deploy/full-access.conf.example` 作为 `antigravity-engine@.service` 的 drop-in，配合为 `antigravity` 账号单独配置的 sudoers 规则。CLI 设置中的 `enableTerminalSandbox` 设置为 `false`。变更后执行 `systemctl daemon-reload`，后续连接会使用新权限。未设置 `PALM_AGY_FULL_ACCESS=1` 时，worker 启动时强制开启终端沙箱。
+
+## 附件上传
+
+单附件最多 95 MiB。20 MiB 以内直接上传，更大的文件按 8 MiB 分片确认并支持续传。会话自最后一次有效活动起保留 24 小时。暂存目录 `.palm-upload-staging` 在工作区根目录下。它需要与项目附件目录处于同一文件系统，以便完整文件原子发布。现有 HTTPS 网关的 20 MiB 请求体配置可容纳分片。
 
 ## 双向项目接替
 

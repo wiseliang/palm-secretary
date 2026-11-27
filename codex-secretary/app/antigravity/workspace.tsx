@@ -9,7 +9,7 @@ import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { downloadHref, exportHref, post, upload, type ConversationTest, type FailureCode, type FileItem, type Turn, type WorkspaceError } from './api';
+import { downloadHref, exportHref, post, upload, type ConversationTest, type FailureCode, type FileItem, type Turn, type UploadProgress, type WorkspaceError } from './api';
 import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
 import { useWorkspace } from './use-workspace';
 import { ExportLink, ModelsPanel, SearchPanel, TasksPanel, UsagePanel, statusText } from './management';
@@ -162,6 +162,8 @@ export default function Workspace() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loginLink, setLoginLink] = useState<LoginLink | null>(null);
   const [lastTest, setLastTest] = useState<{ scope: string; result: ConversationTest }>();
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress>();
+  const uploadController = useRef<AbortController | null>(null);
   const shell = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
@@ -283,21 +285,36 @@ export default function Workspace() {
     }
   }
 
-  function addFiles(files: File[]) {
+  function addFiles(files: File[], resumeId?: string) {
     if (!projectId || activeProject?.archived || !isCurrent(projectId, chatId)) return;
     void run('upload', async () => {
+      const controller = new AbortController();
+      uploadController.current = controller;
       const added: string[] = [];
       try {
         for (const file of files) {
-          if (file.size > 20 * 1024 ** 2) throw new Error(file.name + ' 超过 20 MiB。');
-          await upload(projectId, file);
-          added.push(file.name);
+          const result = await upload(projectId, file, { signal: controller.signal, resumeId, onProgress: setUploadProgress });
+          added.push(result.name);
         }
         setNotice({ text: added.length === 1 ? '附件已上传。' : `已上传 ${added.length} 个附件。` });
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+        setNotice({ text: '传输已停止。已保存的分片可在附件面板继续上传。' });
       } finally {
+        uploadController.current = null;
+        setUploadProgress(undefined);
         if (added.length) updatePicks((current) => Array.from(new Set([...current, ...added])));
         await refresh();
       }
+    });
+  }
+
+  function cancelUpload(id: string) {
+    if (!projectId || !isCurrent(projectId, chatId)) return;
+    void run('upload-cancel', async () => {
+      await post('uploads/cancel', { project: projectId, id });
+      await refresh();
+      setNotice({ text: '续传记录已取消。' });
     });
   }
 
@@ -515,7 +532,9 @@ export default function Workspace() {
           panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'handoffs' ? (handoffTask ? '任务复核' : '项目接替') : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
         } wide={panel === 'files' || panel === 'tasks' || panel === 'search' || panel === 'usage' || panel === 'handoffs'} onClose={() => setPanel(null)}>
           {panel === 'projects' && <ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} />}
-          {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
+          {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected}
+            uploading={pending === 'upload'} uploads={data.uploads ?? []} progress={uploadProgress}
+            onPause={() => uploadController.current?.abort()} onCancelUpload={cancelUpload}
             onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} readOnly={!!activeProject?.archived} onDelete={removeFile} />}
           {panel === 'account' && <AccountPanel engine={data.engine} link={loginLink} busy={Boolean(pending)}
             onQuota={() => openPanel('usage')} onModels={projectId && !activeProject?.archived ? () => openPanel('models') : undefined}

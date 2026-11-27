@@ -5,7 +5,7 @@ import {
   FolderOpen, Paperclip, Plus, X,
 } from '@phosphor-icons/react';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { canPreview, downloadHref, previewHref, type ConversationTest, type Engine, type FileItem, type Snapshot } from './api';
+import { MAX_UPLOAD_BYTES, canPreview, downloadHref, previewHref, type ConversationTest, type Engine, type FileItem, type PendingUpload, type Snapshot, type UploadProgress } from './api';
 
 export function Dialog({ title, wide, onClose, children }: {
   title: string; wide?: boolean; onClose: () => void; children: ReactNode;
@@ -84,15 +84,21 @@ function readableSize(size: number) {
   return `${(size / 1024 ** 2).toFixed(1)} MiB`;
 }
 
-export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, onPick, onUpload, onDone, readOnly, onDelete }: {
+export function FilesPanel({ projectId, files, tab, selected, uploading, uploads, progress, onPause, onCancelUpload, onTab, onPick, onUpload, onDone, readOnly, onDelete }: {
   projectId: string; files: FileItem[]; tab: 'inbox' | 'outbox'; selected: string[]; uploading: boolean;
-  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[]) => void; onDone: () => void; readOnly: boolean;
+  uploads: PendingUpload[]; progress?: UploadProgress; onPause: () => void; onCancelUpload: (id: string) => void;
+  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[], resumeId?: string) => void; onDone: () => void; readOnly: boolean;
   onDelete: (kind: 'inbox' | 'outbox', name: string) => Promise<void>;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
+  const selectedResume = useRef<string | undefined>(undefined);
   const [deletion, setDeletion] = useState<string | null>(null);
   const [fileError, setFileError] = useState('');
   const [deleting, setDeleting] = useState(false);
+  function pickFiles(resumeId?: string) {
+    selectedResume.current = resumeId;
+    fileInput.current?.click();
+  }
   async function remove() {
     if (!deletion || deleting) return;
     setDeleting(true);
@@ -114,18 +120,38 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
       </div>
       {tab === 'inbox' && (
         <div className="ag-file-toolbar">
-          <button type="button" className="ag-button" onClick={() => fileInput.current?.click()} disabled={uploading || readOnly}>
+          <button type="button" className="ag-button" onClick={() => pickFiles()} disabled={uploading || readOnly}>
             <Paperclip size={18} />{uploading ? '正在上传…' : '上传附件'}
           </button>
-          <small className="ag-muted">单个文件最多 20 MiB</small>
+          <small className="ag-muted">单个文件最多 {MAX_UPLOAD_BYTES / 1024 ** 2} MiB</small>
           <input type="file" hidden multiple ref={fileInput} onChange={(event) => {
             const input = event.currentTarget;
             const picked = Array.from(input.files ?? []);
             input.value = '';
-            if (picked.length) onUpload(picked);
+            const resume = selectedResume.current;
+            selectedResume.current = undefined;
+            if (picked.length) onUpload(resume ? picked.slice(0, 1) : picked, resume);
           }} />
         </div>
       )}
+      {tab === 'inbox' && progress && <div className="ag-upload-status">
+        <div role="status"><strong>{progress.name}</strong><span className="ag-muted">
+          {progress.preparing ? '正在校验文件' : progress.received === progress.size ? '正在保存' : `${readableSize(progress.received)} / ${readableSize(progress.size)}`}
+        </span></div>
+        <progress aria-label="当前附件上传进度" max={progress.size} value={progress.preparing ? undefined : progress.received} />
+        <button type="button" className="ag-button" onClick={onPause}>停止传输</button>
+      </div>}
+      {tab === 'inbox' && !uploading && uploads.length > 0 && <section className="ag-pending-uploads" aria-label="可继续上传">
+        <div><h3>可继续上传</h3><p className="ag-muted">重新选择原文件即可继续，分片保留 24 小时。</p></div>
+        {uploads.map((item) => <div key={item.id} className="ag-upload-status">
+          <div><strong>{item.name}</strong><span className="ag-muted">{readableSize(item.received)} / {readableSize(item.size)}</span></div>
+          <progress aria-label={`${item.name} 已上传进度`} max={item.size} value={item.received} />
+          <div className="ag-panel-actions">
+            <button type="button" className="ag-button" onClick={() => pickFiles(item.id)} disabled={readOnly}>继续上传</button>
+            <button type="button" className="ag-link-button" onClick={() => onCancelUpload(item.id)}>取消续传</button>
+          </div>
+        </div>)}
+      </section>}
       {files.length ? (
         <ul className="ag-files-list">
           {files.map((file) => (
