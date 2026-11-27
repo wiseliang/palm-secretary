@@ -118,6 +118,10 @@ def fixture(client, workspaces, diagnosis):
                 chunk(session_id, "已有部分结果\n")
                 write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 504, "message": "deadline exceeded"}})
                 return
+            if name.startswith("unknown warning"):
+                chunk(session_id, "\n⚠ INTERNAL (code 500): Request could not complete.\n")
+                response(prompt, {"stopReason": "end_turn"})
+                return
             chunks = (REGION_WARNING[:35], REGION_WARNING[35:]) if name.startswith("region stream") else ("收到",)
             for text in chunks:
                 chunk(session_id, text)
@@ -262,6 +266,10 @@ def main():
                 if item["id"] == "c" * 32 and item["status"] == "failed"), None))
             assert expired["failure_code"] == "authorization"
             assert request("POST", "engine/check", {})["engine"] == "ready"
+            request("POST", "turns", {**turn, "text": "unknown warning", "requestId": "d" * 32}, code=202)
+            warning = wait_for(lambda snapshot: not snapshot["active"] and next((item for item in snapshot["turns"]
+                if item["id"] == "d" * 32 and item["status"] == "failed"), None))
+            assert warning["failure_code"] == "upstream" and not warning["reply"]
             process.terminate()
             process.wait(timeout=5)
             web.unlink(missing_ok=True)

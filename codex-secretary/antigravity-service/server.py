@@ -386,7 +386,7 @@ def provider_failure(message, code=None):
         return "authorization"
     if code == 429 or any(value in text for value in ("resource_exhausted", "quota exceeded", "quota exhausted", "rate limit", "too many requests")):
         return "quota"
-    if any(value in text for value in ("model not found", "model is not available", "model is unavailable", "unsupported model", "model_not_found")):
+    if any(value in text for value in ("model not found", "model is not available", "model is unavailable", "unsupported model", "model_not_found", "model_not_available")):
         return "model"
     if code in (408, 504) or any(value in text for value in ("deadline_exceeded", "timed out", "timeout")):
         return "timeout"
@@ -419,7 +419,8 @@ def split_provider_warning(reply):
     if not warning:
         return None, reply
     reason, status, message = warning.groups()
-    code = provider_failure(reason + " " + message, int(status))
+    status_code = int(status)
+    code = provider_failure(reason + " " + message, status_code) or ("upstream" if status_code >= 400 else None)
     return (code, "\n".join(lines[:-1]).rstrip()) if code else (None, reply)
 
 
