@@ -51,6 +51,7 @@ export type ProjectTask = {
   outputBaseline?: Record<string, string>;
   clientRequestId?: string;
   submissionPending?: boolean;
+  attentionDismissed?: boolean;
   submissionEvidence?: SubmissionEvidence;
   reconciledAt?: string;
   gitBaseline?: GitSnapshot;
@@ -326,6 +327,32 @@ export class ProjectStore {
     return this.state.tasks.filter((task) => task.projectId === projectId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 200).map((task) => this.publicTask(task));
   }
 
+  taskRecord(projectId: string, taskId: string): ProjectTask | undefined {
+    this.getProject(projectId);
+    const task = this.state.tasks.find((item) => item.projectId === projectId && item.taskId === taskId);
+    return task && this.publicTask(task);
+  }
+
+  tasksNeedingAttention() {
+    const projects = new Map(this.state.projects.filter((item) => !item.archivedAt).map((item) => [item.id, item.name]));
+    const threads = new Set(this.state.threads.filter((item) => !item.archivedAt).map((item) => item.threadId));
+    const tasks = this.state.tasks.filter((task) => projects.has(task.projectId) && threads.has(task.threadId) &&
+      (task.submissionPending || task.status === 'failed' && !task.attentionDismissed));
+    return tasks.map((task) => ({
+      id: task.taskId, projectId: task.projectId, projectName: projects.get(task.projectId)!,
+      chatId: task.threadId, title: task.title, details: task.errorMessage?.slice(0, 300),
+      kind: task.submissionPending ? 'review' as const : 'failed' as const, updated: Date.parse(task.updatedAt),
+    }));
+  }
+
+  async dismissFailedTask(projectId: string, taskId: string) {
+    const task = this.state.tasks.find((item) => item.projectId === projectId && item.taskId === taskId);
+    if (!task || task.status !== 'failed' || task.submissionPending) return false;
+    task.attentionDismissed = true;
+    await this.persist();
+    return true;
+  }
+
   listCompletedTasksSince(since: string): ProjectTask[] {
     const sinceTime = Date.parse(since);
     if (!Number.isFinite(sinceTime)) throw new Error('完成时间游标无效');
@@ -484,6 +511,7 @@ export class ProjectStore {
     delete visible.verificationCommands;
     delete visible.fileChangeDetected;
     delete visible.submissionEvidence;
+    delete visible.attentionDismissed;
     return { ...visible, attachments: [...task.attachments], outputPaths: [...task.outputPaths] };
   }
 

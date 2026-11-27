@@ -20,6 +20,11 @@ type Change = { path: string; operation: 'add' | 'update' | 'delete' | 'conflict
 type Review = { changes: Change[]; gitChange: boolean; gitConflict: boolean; targetVersion: string | null };
 type Detail = { record: HandoffRecord; review?: Review | null; reviewError?: string; versionStatus?: 'same' | 'changed' | 'unknown' };
 
+function selectedPaths(value: Detail) {
+  return value.record.existing && value.review && !value.review.gitChange && value.review.changes.length
+    ? value.review.changes.filter((change) => change.operation !== 'conflict').map((change) => change.path) : undefined;
+}
+
 const names = { palm: '掌心助理', antigravity: 'Antigravity' };
 const phases = { draft: '待确认', pending: '待接手', applying: '结果待确认', accepted: '已接手', cancelled: '已撤回', restored: '已恢复' };
 const changes = { add: '新增', update: '修改', delete: '删除', conflict: '冲突' };
@@ -63,11 +68,12 @@ function makePrompt(record: HandoffRecord) {
 
 export type HandoffProps = {
   engine: HandoffEngine; project?: string | null; initial: HandoffTab;
+  initialRecord?: string;
   reviewTask?: ReviewSource;
   onUse: (record: HandoffRecord, prompt: string) => void | Promise<void>;
 };
 
-export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: HandoffProps) {
+export function HandoffPanel({ engine, project, initial, initialRecord, reviewTask, onUse }: HandoffProps) {
   const [tab, setTab] = useState(initial);
   const [records, setRecords] = useState<HandoffRecord[]>([]);
   const [detail, setDetail] = useState<Detail>();
@@ -79,7 +85,7 @@ export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: Ha
   const [reportOutcome, setReportOutcome] = useState<ReportOutcome>('findings');
   const [reportText, setReportText] = useState('');
   const [notes, setNotes] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(Boolean(initialRecord));
   const [error, setError] = useState('');
   const notesId = useId();
   const reportId = useId();
@@ -93,6 +99,20 @@ export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: Ha
       .catch((problem: Error) => { if (active) setError(problem.message); });
     return () => { active = false; };
   }, [query]);
+
+  useEffect(() => {
+    if (!initialRecord) return;
+    let active = true;
+    void request<Detail>('/' + encodeURIComponent(initialRecord) + '?engine=' + engine)
+      .then((value) => {
+        if (!active) return;
+        setDetail(value);
+        setTargetPaths(selectedPaths(value));
+      })
+      .catch((problem: Error) => { if (active) setError(problem.message); })
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, [engine, initialRecord]);
 
   async function work(callback: () => Promise<void>) {
     if (busy) return;
@@ -132,8 +152,7 @@ export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: Ha
       setReportText('');
       const value = await request<Detail>('/' + record.id + '?engine=' + engine);
       setDetail(value);
-      setTargetPaths(value.record.existing && value.review && !value.review.gitChange && value.review.changes.length
-        ? value.review.changes.filter((change) => change.operation !== 'conflict').map((change) => change.path) : undefined);
+      setTargetPaths(selectedPaths(value));
     });
   }
 
@@ -175,8 +194,8 @@ export function HandoffPanel({ engine, project, initial, reviewTask, onUse }: Ha
 
   return <section className="handoff">
     <div className="handoff-tabs" aria-label="接替操作">
-      {(reviewTask ? ['send', 'history'] as const : Object.keys(tabs) as HandoffTab[]).map((name) => <button key={name} type="button" disabled={busy}
-        aria-pressed={tab === name} onClick={() => switchTo(name)}>{reviewTask ? name === 'send' ? '发起复核' : '复核记录' : tabs[name]}</button>)}
+      {(reviewTask ? ['send', 'history'] as const : Object.keys(tabs) as HandoffTab[]).map((name) => <button key={name} type="button"
+        disabled={busy} aria-pressed={tab === name} onClick={() => switchTo(name)}>{reviewTask ? name === 'send' ? '发起复核' : '复核记录' : tabs[name]}</button>)}
     </div>
     {error && <p className="handoff-error" role="alert">{error}</p>}
     {detail?.reviewError && <p className="handoff-error" role="status">{detail.reviewError}</p>}

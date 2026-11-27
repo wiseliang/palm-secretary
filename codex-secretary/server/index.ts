@@ -592,10 +592,18 @@ app.get<{ Querystring: { since?: string } }>('/api/tasks/completed', async (requ
   };
 });
 
-app.get<{ Querystring: { projectId?: string } }>('/api/tasks', async (request, reply) => {
+app.get<{ Querystring: { projectId?: string; task?: string } }>('/api/tasks', async (request, reply) => {
   if (!requireOwner(request, reply)) return;
-  void reconciler.run(request.query.projectId ?? 'default').catch(() => undefined);
-  return { tasks: projects.listTasks(request.query.projectId ?? 'default') };
+  const project = request.query.projectId ?? 'default';
+  if (request.query.task) {
+    try {
+      const task = projects.taskRecord(project, request.query.task);
+      if (task) return { tasks: [task] };
+    } catch { /* project no longer exists */ }
+    return reply.code(404).send({ error: '任务已不存在' });
+  }
+  void reconciler.run(project).catch(() => undefined);
+  return { tasks: projects.listTasks(project) };
 });
 
 app.post<{ Querystring: { projectId?: string } }>('/api/tasks/reconcile', async (request, reply) => {

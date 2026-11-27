@@ -43,7 +43,7 @@ async function start() {
 }
 
 async function api(method, endpoint, payload, status = 200, owner = true) {
-  const response = await server.inject({ method, url: '/api/handoffs' + endpoint, payload,
+  const response = await server.inject({ method, url: endpoint.startsWith('/api/') ? endpoint : '/api/handoffs' + endpoint, payload,
     headers: owner ? { 'x-fixture': 'owner' } : {} });
   assert.equal(response.statusCode, status, `${method} ${endpoint}: ${response.body}`);
   return response.json();
@@ -242,15 +242,20 @@ try {
   assert.match(reviewRequest.record.target.name, /^复核/u);
   assert.match(reviewRequest.record.version, /^[0-9a-f]{64}$/);
   await send(reviewRequest.record);
+  const listAttention = async () => (await api('GET', '/api/attention')).items;
+  await api('GET', '/api/attention', undefined, 401, false);
+  assert.equal((await listAttention()).find((item) => item.id === reviewRequest.record.id).kind, 'handoff');
   const reportBody = { engine: 'antigravity', outcome: 'findings', text: 'outbox/提纲.md:1 缺少边界案例。' };
   await api('POST', '/' + reviewRequest.record.id + '/report', reportBody, 409);
   const reviewCopy = (await accept(reviewRequest.record, null)).record;
+  assert.equal((await listAttention()).find((item) => item.id === reviewRequest.record.id).handoffTab, 'history');
   const reviewCopyPath = path.join(root, reviewCopy.target.id);
   assert.equal((await agWeb('GET', `/state?project=${reviewCopy.target.id}&chat=${reviewCopy.chat}`)).turns.length, 0);
   await writeFile(path.join(reviewCopyPath, 'outbox', '提纲.md'), '副本中的试改');
   await begin('antigravity', reviewCopy.target.id, '交回复核副本', 409);
   await api('POST', '/' + reviewRequest.record.id + '/report', { ...reportBody, engine: 'palm' }, 409);
   await api('POST', '/' + reviewRequest.record.id + '/report', reportBody);
+  assert.ok(!(await listAttention()).some((item) => item.id === reviewRequest.record.id));
   await api('POST', '/' + reviewRequest.record.id + '/report', reportBody);
   await api('POST', '/' + reviewRequest.record.id + '/report', { ...reportBody, text: '重复覆盖' }, 409);
   const original = await api('GET', `?engine=palm&project=${source.id}&task=${palmReviewId}`);
@@ -271,10 +276,37 @@ with sqlite3.connect(sys.argv[1]) as db:
   await send(reverseReview.record);
   await accept(reverseReview.record, null);
   await api('POST', '/' + reverseReview.record.id + '/report', { engine: 'palm', outcome: 'passed', text: '已检查，案例正确。' });
+  const submitted = 'pending:attention-review';
+  await projects.rememberTask(submitted, 'review-thread', source.id, '提交结果待核对');
+  const failure = 'attention-palm-failure';
+  await projects.rememberTask(failure, 'review-thread', source.id, '掌心助理失败任务');
+  await projects.finishTask('review-thread', failure, 'failed', '模拟失败');
+  const agFailure = 'd'.repeat(32);
+  const agInterrupted = 'e'.repeat(32);
+  execFileSync('/usr/bin/python3', ['-c', `import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executemany("INSERT INTO turns (id,chat_id,prompt,status,created,needs_review) VALUES (?,?,?,?,?,?)", [
+        (sys.argv[3],sys.argv[2],"AG 失败任务","failed",2,0),
+        (sys.argv[4],sys.argv[2],"AG 中断任务","interrupted",3,1),
+    ])`, path.join(state, 'app.sqlite3'), agChat.id, agFailure, agInterrupted]);
+  const items = await listAttention();
+  assert.deepEqual(items.filter((item) => [failure, agFailure].includes(item.id)).map((item) => item.engine).sort(), ['antigravity', 'palm']);
+  assert.equal(items.find((item) => item.id === submitted).kind, 'review');
+  assert.equal(items.find((item) => item.id === agInterrupted).kind, 'review');
+  await api('POST', '/api/attention/dismiss', { engine: 'palm', project: source.id, task: submitted }, 409);
+  await api('POST', '/api/attention/dismiss', { engine: 'palm', project: source.id, task: failure });
+  await api('POST', '/api/attention/dismiss', { engine: 'antigravity', project: reverseSource.id, task: agFailure });
+  assert.equal(projects.taskRecord(source.id, failure).status, 'failed');
+  const exact = await agWeb('GET', `/tasks?project=${reverseSource.id}&task=${agFailure}`);
+  assert.deepEqual(exact.tasks.map((task) => task.id), [agFailure]);
+  assert.equal(exact.tasks[0].status, 'failed');
   await server.close();
   await start();
+  assert.ok(!(await listAttention()).some((item) => [failure, agFailure].includes(item.id)));
+  assert.ok((await listAttention()).some((item) => item.id === agInterrupted));
   assert.equal((await api('GET', `?engine=antigravity&project=${reverseSource.id}&task=${agTaskId}`)).items[0].report.outcome, 'passed');
   console.log('Manual reviews passed: both ways, completed-task validation, independent copies, report publication, version drift and restart.');
+  console.log('Attention list passed: owner access, handoff and review transitions, exact-task lookup and persisted failure dismissals.');
   console.log('Handoff passed: both ways, restart, conflicts, clean shallow Git, selective dirty Git, partial apply, preserved index and guarded restore.');
 } finally {
   if (server) await server.close();

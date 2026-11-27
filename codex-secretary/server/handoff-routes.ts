@@ -30,6 +30,12 @@ type Handoff = {
 };
 type Body = Record<string, unknown>;
 type RequireOwner = (request: FastifyRequest, reply: FastifyReply) => boolean;
+type AttentionTask = ReturnType<ProjectStore['tasksNeedingAttention']>[number];
+export type AttentionItem = {
+  engine: Engine; kind: 'handoff' | 'review' | 'failed'; id: string;
+  projectId: string; projectName: string; title: string; updated: number;
+  chatId?: string; details?: string; handoffTab?: 'inbox' | 'history';
+};
 
 const ENGINE = z.enum(['palm', 'antigravity']);
 const ID = z.string().uuid();
@@ -93,10 +99,10 @@ function local<T>(helper: string, body: Body): Promise<T> {
   });
 }
 
-function antigravity<T>(socketPath: string, body: Body): Promise<T> {
+function antigravity<T>(socketPath: string, body: Body, timeout = 88_000): Promise<T> {
   return new Promise((resolve, reject) => {
     const payload = Buffer.from(JSON.stringify(body));
-    const connection = httpRequest({ socketPath, path: '/handoff', method: 'POST', timeout: 88_000,
+    const connection = httpRequest({ socketPath, path: '/handoff', method: 'POST', timeout,
       headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length } }, (response) => {
       let total = 0;
       const chunks: Buffer[] = [];
@@ -331,6 +337,40 @@ export function registerHandoffRoutes(app: FastifyInstance, options: {
   }
   function id(request: FastifyRequest) { return ID.parse((request.params as { id?: string }).id); }
 
+  get('/api/attention', async (request) => {
+    const { limit } = z.object({ limit: z.coerce.number().int().min(30).max(1000).default(60) }).parse(request.query);
+    const [handoffs, companion] = await Promise.allSettled([
+      all(),
+      antigravity<{ tasks: AttentionTask[] }>(socket, { action: 'attention' }, 3500),
+    ]);
+    const items: AttentionItem[] = projects.tasksNeedingAttention().map((task) => ({ ...task, engine: 'palm' }));
+    const unavailable = [];
+    if (companion.status === 'fulfilled') items.push(...companion.value.tasks.map((task): AttentionItem => ({ ...task, engine: 'antigravity' })));
+    else unavailable.push('antigravity');
+    if (handoffs.status === 'fulfilled') {
+      for (const record of handoffs.value) {
+        const reportPending = record.state === 'accepted' && record.task && !record.report;
+        if (record.state !== 'pending' && !reportPending) continue;
+        items.push({
+          engine: record.target.engine, kind: reportPending ? 'review' : 'handoff', id: record.id,
+          projectId: record.target.id, projectName: record.existing ? record.target.name : record.source.name,
+          title: record.task?.title ?? record.source.name, updated: (record.accepted ?? record.created),
+          handoffTab: reportPending ? 'history' : 'inbox',
+          details: reportPending ? '复核副本已接收，待提交报告。' : record.task ? '收到手动复核请求。' : undefined,
+        });
+      }
+    } else unavailable.push('handoffs');
+    const order = { handoff: 0, review: 1, failed: 2 };
+    items.sort((a, b) => order[a.kind] - order[b.kind] || b.updated - a.updated);
+    return { items: items.slice(0, limit), more: items.length > limit, unavailable };
+  });
+  post('/api/attention/dismiss', async (request) => {
+    const { engine, project, task } = z.object({ engine: ENGINE, project: z.string().regex(PROJECT), task: TASK }).parse(request.body);
+    const ok = engine === 'palm' ? await projects.dismissFailedTask(project, task) :
+      (await antigravity<{ ok: boolean }>(socket, { action: 'dismiss-failed', project, task }, 3500)).ok;
+    if (!ok) throw new HandoffIssue('任务状态已变化，请刷新待处理列表', 409);
+    return { ok };
+  });
   get('/api/handoffs', async (request) => {
     const query = z.object({ engine: ENGINE, project: z.string().regex(PROJECT).optional(), task: TASK.optional() }).parse(request.query);
     const { engine } = query;

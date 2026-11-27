@@ -134,6 +134,7 @@ def initialize_db():
             "attachments": "TEXT NOT NULL DEFAULT '[]'", "model": "TEXT",
             "started": "INTEGER", "finished": "INTEGER", "output_before": "TEXT",
             "results": "TEXT NOT NULL DEFAULT '[]'", "needs_review": "INTEGER NOT NULL DEFAULT 0",
+            "attention_dismissed": "INTEGER NOT NULL DEFAULT 0",
             "failure_code": "TEXT",
         },
     }
@@ -981,7 +982,7 @@ def set_model(body):
     return {"model": selection}
 
 
-def task_history(project_id, before):
+def task_history(project_id, before, task_id=None):
     project(project_id)
     try:
         row_before = 2**63-1 if before is None else int(before)
@@ -993,12 +994,25 @@ def task_history(project_id, before):
         SELECT t.rowid AS cursor,t.id,t.chat_id,c.title AS chat_title,
             substr(t.prompt,1,240) AS title,t.status,t.details,t.created,t.started,t.finished,
             t.model,t.results,t.needs_review,t.failure_code FROM turns t JOIN chats c ON c.id=t.chat_id
-        WHERE c.project_id=? AND t.rowid<? ORDER BY t.rowid DESC LIMIT 41
-    """, (project_id, row_before))
+        WHERE c.project_id=? AND t.rowid<? AND (? IS NULL OR t.id=?) ORDER BY t.rowid DESC LIMIT 41
+    """, (project_id, row_before, task_id, task_id))
     items = rows[:40]
     for item in items:
         item["results"] = json.loads(item["results"])
     return {"tasks": items, "next": items[-1]["cursor"] if len(rows)>40 else None}
+
+
+def tasks_needing_attention():
+    return query("""
+        SELECT t.id,p.id AS projectId,p.name AS projectName,c.id AS chatId,
+            substr(t.prompt,1,240) AS title,substr(t.details,1,300) AS details,
+            CASE WHEN t.needs_review=1 THEN 'review' ELSE 'failed' END AS kind,
+            coalesce(t.finished,t.started,t.created)*1000 AS updated
+        FROM turns t JOIN chats c ON c.id=t.chat_id JOIN projects p ON p.id=c.project_id
+        WHERE p.archived=0 AND c.archived=0 AND (
+            t.needs_review=1 OR (t.status='failed' AND t.attention_dismissed=0))
+        ORDER BY updated DESC,t.id DESC
+    """)
 
 
 def search(project_id, keyword):
@@ -1183,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/antigravity/preview":
                 return self.download(params.get("project"), params.get("name"), params.get("kind", "outbox"), preview=True)
             if path == "/api/antigravity/tasks":
-                return self.send_json(task_history(params.get("project"), params.get("before")))
+                return self.send_json(task_history(params.get("project"), params.get("before"), params.get("task")))
             if path == "/api/antigravity/search":
                 return self.send_json(search(params.get("project"), params.get("q")))
             if path == "/api/antigravity/export":
@@ -1315,12 +1329,22 @@ class HandoffHandler(Handler):
             raise PublicError("接替请求格式无效。", 400)
         self.connection.settimeout(30)
         body = json.loads(self.rfile.read(size))
+        action = body.get("action")
+        if action == "attention":
+            return self.send_json({"tasks": tasks_needing_attention()})
         project_id = body.get("project")
         if not isinstance(project_id, str) or not re.fullmatch(r"[0-9a-f]{32}", project_id):
             raise PublicError("项目编号无效。", 400)
         root = WORK / project_id
-        action = body.get("action")
         with lock:
+            if action == "dismiss-failed":
+                with db:
+                    result = db.execute("""
+                        UPDATE turns SET attention_dismissed=1
+                        WHERE id=? AND status='failed' AND needs_review=0
+                            AND chat_id IN (SELECT id FROM chats WHERE project_id=?)
+                    """, (body.get("task"), project_id))
+                return self.send_json({"ok": result.rowcount > 0})
             if action == "receipt":
                 return self.send_json({"applied": root.is_dir() and receipt(root, body.get("id"))
                                        and bool(query("SELECT 1 FROM projects WHERE id=?", (project_id,)))})

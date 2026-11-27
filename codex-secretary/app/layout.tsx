@@ -3,6 +3,7 @@ import './globals.css';
 import './interaction-polish.css';
 import './knowledge.css';
 import './handoff.css';
+import './attention.css';
 
 export const metadata: Metadata = {
   title: '掌心助理',

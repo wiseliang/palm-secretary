@@ -27,8 +27,8 @@ function Message({ error }: { error: string }) {
 
 type TaskPage = { tasks: Task[]; next: number | null };
 
-export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
-  projectId: string; onOpen: (chatId: string, turnId: string) => void; onRefresh: () => void;
+export function TasksPanel({ projectId, focus, onOpen, onRefresh, onCrossReview }: {
+  projectId: string; focus?: string; onOpen: (chatId: string, turnId: string) => void; onRefresh: () => void;
   onCrossReview: (task: Task, tab: 'send' | 'history') => void;
 }) {
   const [page, setPage] = useState<TaskPage>({ tasks: [], next: null });
@@ -43,7 +43,7 @@ export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
     setError('');
     try {
       const result = await get<TaskPage>('tasks', {
-        project: projectId, ...(before ? { before: String(before) } : {}),
+        project: projectId, ...(focus ? { task: focus } : {}), ...(before ? { before: String(before) } : {}),
       });
       if (ticket === requestNumber.current) {
         setPage((current) => before ? { ...result, tasks: [...current.tasks, ...result.tasks] } : result);
@@ -58,7 +58,7 @@ export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
   useEffect(() => {
     let disposed = false;
     const ticket = ++requestNumber.current;
-    get<TaskPage>('tasks', { project: projectId }).then((result) => {
+    get<TaskPage>('tasks', { project: projectId, ...(focus ? { task: focus } : {}) }).then((result) => {
       if (!disposed && ticket === requestNumber.current) setPage(result);
     }).catch((problem) => {
       if (!disposed && ticket === requestNumber.current) setError(errorText(problem));
@@ -66,7 +66,7 @@ export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
       if (!disposed && ticket === requestNumber.current) setBusy(false);
     });
     return () => { disposed = true; };
-  }, [projectId]);
+  }, [projectId, focus]);
 
   async function inspect(id: string, confirmed = false) {
     setBusy(true);
@@ -92,7 +92,7 @@ export function TasksPanel({ projectId, onOpen, onRefresh, onCrossReview }: {
         {busy && <span className="ag-muted" role="status">正在读取…</span>}
       </div>
       <Message error={error} />
-      {!busy && !page.tasks.length && !error && <p className="ag-muted">这个项目还没有任务。</p>}
+      {!busy && !page.tasks.length && !error && <p className="ag-muted">{focus ? '这条任务已不存在。' : '这个项目还没有任务。'}</p>}
       <ul className="ag-management-list">
         {page.tasks.map((task) => (
           <li key={task.id}>

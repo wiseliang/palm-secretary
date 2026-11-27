@@ -57,6 +57,7 @@ import Link from "next/link";
 import { splitKnowledgeReference, withKnowledgeReference, replaceReferenceQuestion, type KnowledgeReference } from './knowledge-reference';
 import KnowledgeReferenceCard from './knowledge-reference-card';
 import { HandoffDialog, type HandoffRecord, type HandoffTab, type ReviewSource } from './handoff';
+import { AttentionList, setTaskLocation, TaskScopeTabs } from './attention';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1467,6 +1468,10 @@ export default function Home() {
     const url = new URL(window.location.href);
     if (next === "knowledge") url.searchParams.set("knowledge", url.searchParams.get("knowledge") || "");
     else { url.searchParams.delete("knowledge"); if (url.hash.startsWith("#kb-")) url.hash = ""; }
+    if (next !== 'history') {
+      url.searchParams.delete('tasks');
+      url.searchParams.delete('attentionTask');
+    }
     window.history.pushState({}, "", url);
     setCurrentView(next);
   }, []);
@@ -1541,6 +1546,41 @@ export default function Home() {
   const [openMenu, setOpenMenu] = useState<OpenMenu>();
   const [handoffTab, setHandoffTab] = useState<HandoffTab>();
   const [handoffTask, setHandoffTask] = useState<ReviewSource>();
+  const [handoffRecord, setHandoffRecord] = useState<string>();
+  const [taskScope, setTaskScope] = useState<'project' | 'attention'>('project');
+  const [focusedTask, setFocusedTask] = useState<{ project: string; id: string }>();
+  const [focusedResult, setFocusedResult] = useState<ProjectTask | null>();
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const query = new URLSearchParams(window.location.search);
+      const record = query.get('handoff');
+      const task = query.get('attentionTask');
+      const project = query.get('project');
+      if (record) {
+        setHandoffRecord(record);
+        setHandoffTab(query.get('handoffTab') === 'history' ? 'history' : 'inbox');
+      } else if (task && project) {
+        setProjectId(project);
+        setFocusedTask({ project, id: task });
+        setCurrentView('history');
+      } else if (query.get('tasks') === 'attention') {
+        setTaskScope('attention');
+        setCurrentView('history');
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated || !focusedTask) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ projectId: focusedTask.project, task: focusedTask.id });
+    void fetch('/api/tasks?' + query, { signal: controller.signal })
+      .then(async (response) => response.ok ? (await response.json() as { tasks: ProjectTask[] }).tasks[0] : null)
+      .then((task) => { if (!controller.signal.aborted) setFocusedResult(task ?? null); })
+      .catch(() => { if (!controller.signal.aborted) setFocusedResult(null); });
+    return () => controller.abort();
+  }, [authenticated, focusedTask]);
   const [projectDialog, setProjectDialog] = useState<ProjectDialog>();
   const [projectDialogBusy, setProjectDialogBusy] = useState(false);
   const [shareDialog, setShareDialog] = useState<ShareTargetDialog>();
@@ -1655,6 +1695,10 @@ export default function Home() {
       task.title.toLowerCase().includes(recordQuery) ||
       remoteThreadIds.has(task.threadId),
   );
+  const taskSelected = focusedTask?.project === projectId ? focusedTask : undefined;
+  const selectedTaskRecord = taskSelected ? tasks.find((task) => task.taskId === taskSelected.id && task.projectId === projectId) ??
+    (focusedResult?.taskId === taskSelected.id && focusedResult.projectId === projectId ? focusedResult : undefined) : undefined;
+  const historyTasks = taskSelected ? (selectedTaskRecord ? [selectedTaskRecord] : []) : matchingTasks;
   const matchingThreads = threads.filter(
     (thread) =>
       thread.title.toLowerCase().includes(recordQuery) ||
@@ -2927,7 +2971,7 @@ export default function Home() {
     if (next.length > 50_000) throw new Error('当前项目的草稿太长，请先保存草稿再打开接替对话');
     await loadProjects();
     window.localStorage.setItem(key, next);
-    setHandoffTab(undefined);
+    closeHandoff();
     setShowArchived(false);
     if (projectId !== record.target.id) setProjectId(record.target.id);
     else {
@@ -2936,6 +2980,19 @@ export default function Home() {
       void loadProjectCore(record.target.id);
     }
     setView('chat');
+  }
+
+  function closeHandoff() {
+    setHandoffTab(undefined);
+    setHandoffTask(undefined);
+    if (handoffRecord) setTaskLocation();
+    setHandoffRecord(undefined);
+  }
+
+  function changeTaskScope(next: 'project' | 'attention') {
+    setFocusedTask(undefined);
+    setTaskScope(next);
+    setTaskLocation(next);
   }
 
   async function createProject(name: string) {
@@ -3676,6 +3733,7 @@ export default function Home() {
       const body = await response.json();
       if (!response.ok) throw new Error(body.error ?? "核对失败");
       await loadProjectData(projectId);
+      setFocusedTask((current) => current?.id === task.taskId ? { ...current } : current);
       setNotice("已记录核对结果；如需再次执行，请主动发起新任务");
     } catch (error) { setNotice(error instanceof Error ? error.message : "核对失败，请稍后重试"); }
   }
@@ -4157,7 +4215,7 @@ export default function Home() {
   return (
     <main className="app-shell">
       {handoffTab && <HandoffDialog engine="palm" project={projectReadOnly ? null : projectId} initial={handoffTab}
-        reviewTask={handoffTask} onClose={() => { setHandoffTab(undefined); setHandoffTask(undefined); }} onUse={openHandoff} />}
+        initialRecord={handoffRecord} reviewTask={handoffTask} onClose={closeHandoff} onUse={openHandoff} />}
       {view === "chat" && threadId && (
         <a
           className="thread-export-floating"
@@ -4972,15 +5030,15 @@ export default function Home() {
             <div className="panel-title">
               <div>
                 <p className="eyebrow">任务中心</p>
-                <h2>{activeProject?.name ?? "当前项目"}</h2>
-                <p className="task-definition">
+                <h2>{taskScope === 'attention' ? '待处理事项' : activeProject?.name ?? "当前项目"}</h2>
+                {taskScope === 'project' && <p className="task-definition">
                   任务会保留上下文；每次发送给 Codex 会产生一条执行记录。
-                </p>
-                {activeProject?.archivedAt && (
+                </p>}
+                {taskScope === 'project' && activeProject?.archivedAt && (
                   <span className="archived-badge">已归档 · 只读</span>
                 )}
               </div>
-              <div className="panel-title-actions">
+              {taskScope === 'project' && <div className="panel-title-actions">
                 <button
                   disabled={Boolean(activeProject?.archivedAt)}
                   onClick={newConversation}
@@ -4988,8 +5046,13 @@ export default function Home() {
                   <Plus size={17} weight="bold" />
                   新任务
                 </button>
-              </div>
+              </div>}
             </div>
+            <TaskScopeTabs scope={taskScope} onChange={changeTaskScope}>
+              {taskSelected && <button type="button" className="attention-button" onClick={() => changeTaskScope('project')}>查看此项目全部任务</button>}
+            </TaskScopeTabs>
+            {taskScope === 'attention' ? <AttentionList /> : <>
+            {taskSelected && !selectedTaskRecord && <p className="empty-panel" role="status">{focusedResult === undefined ? '正在读取目标任务…' : '无法读取目标任务。'}</p>}
             {gitOpen && (
               <section className="git-review">
                 <div className="git-review-head">
@@ -5151,14 +5214,14 @@ export default function Home() {
                     )}
               </section>
             )}
-            {!showArchived && matchingTasks.length > 0 && (
+            {(!showArchived || taskSelected) && historyTasks.length > 0 && (
               <section className="task-section">
                 <div className="section-heading">
                   <strong>最近执行</strong>
                   <span>每次发送给 Codex 的执行记录</span>
                 </div>
                 <div className="task-list">
-                  {matchingTasks.map((task) => (
+                  {historyTasks.map((task) => (
                     <article
                       key={task.taskId}
                       className={`task-card ${task.status}`}
@@ -5336,6 +5399,7 @@ export default function Home() {
                 </div>
               )}
             </section>
+            </>}
           </div>
         )}
         {view === "files" && (
