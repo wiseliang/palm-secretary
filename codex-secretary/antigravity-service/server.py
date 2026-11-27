@@ -12,6 +12,7 @@ import socket
 import socketserver
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 import uuid
@@ -34,12 +35,27 @@ DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 REGION_REASON = "User location is not supported for the API use."
 REGION_WARNING = "⚠ FAILED_PRECONDITION (code 400): " + REGION_REASON
 REGION_DETAIL = "Google 拒绝了本次请求：当前地区不受支持。请用官方 Antigravity 检查账号能否对话。"
+DIALOGUE_ERRORS = {
+    "authorization": "Google 登录已失效或尚未授权，请重新连接账号。",
+    "region": REGION_DETAIL,
+    "quota": "Google 返回额度或频率限制。可查看余额和重置时间，或尝试其他模型。",
+    "model": "所选模型或推理强度当前不可用。请刷新模型列表并重新选择。",
+    "timeout": "Antigravity 等待响应超时。请稍后测试对话或重试。",
+    "connection": "Antigravity 连接中断。请检查服务器网络，再测试对话。",
+    "upstream": "Antigravity 未完成请求。可先测试对话，再决定是否重试。",
+    "no_response": "Antigravity 没有返回可确认的文字回复。请测试对话或重试。",
+    "response_limit": "本轮达到响应长度上限。可拆成较小的任务后继续。",
+    "interrupted": "服务重启，请先核对已有成果。",
+}
+TEST_PROMPT = "Reply with exactly PALM_DIALOG_OK. Do not call tools or write any files."
+WARNING_LINE = re.compile(r"^\s*⚠\ufe0f?\s+([A-Z_]+)\s*\(code\s+([0-9]+)\):\s*(.*?)\s*$")
 log = logging.getLogger("palm-antigravity")
 
 lock = threading.RLock()
 running = None
 login = None
 engine_result = None
+conversation_checking = False
 db = None
 active_uploads = {}
 
@@ -51,7 +67,16 @@ class PublicError(Exception):
 
 
 class RpcError(RuntimeError):
-    pass
+    def __init__(self, message, code=None, reason=""):
+        super().__init__(message)
+        self.code = code
+        self.reason = reason
+
+
+class DialogueIssue(PublicError):
+    def __init__(self, code):
+        super().__init__(DIALOGUE_ERRORS[code], 409)
+        self.code = code
 
 
 def now():
@@ -107,6 +132,7 @@ def initialize_db():
             "attachments": "TEXT NOT NULL DEFAULT '[]'", "model": "TEXT",
             "started": "INTEGER", "finished": "INTEGER", "output_before": "TEXT",
             "results": "TEXT NOT NULL DEFAULT '[]'", "needs_review": "INTEGER NOT NULL DEFAULT 0",
+            "failure_code": "TEXT",
         },
     }
     with db:
@@ -117,13 +143,15 @@ def initialize_db():
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {field} {declaration}")
         db.execute("""
             UPDATE turns SET status='interrupted', needs_review=1, finished=?,
-                details='服务重启，请先核对已有成果。'
+                details=?, failure_code='interrupted'
             WHERE status IN ('running','waiting','cancelling')
-        """, (now(),))
+        """, (now(), DIALOGUE_ERRORS["interrupted"]))
         db.execute("""
-            UPDATE turns SET status='failed', details=?, reply=''
+            UPDATE turns SET status='failed', details=?, reply='', failure_code='region'
             WHERE status='completed' AND trim(reply, ?) = ?
         """, (REGION_DETAIL, " \n\r\t", REGION_WARNING))
+        db.execute("UPDATE turns SET failure_code='region' WHERE status='failed' AND failure_code IS NULL AND details=?",
+                   (REGION_DETAIL,))
         db.execute("CREATE INDEX IF NOT EXISTS turn_chat ON turns(chat_id)")
         db.execute("CREATE INDEX IF NOT EXISTS chat_project ON chats(project_id)")
 
@@ -259,10 +287,11 @@ def create_project(name):
 
 
 class Wire:
-    def __init__(self, mode, cwd=None):
+    def __init__(self, mode, cwd=None, rpc_timeout=25):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.buffer = b""
         self.next_id = 0
+        self.rpc_timeout = rpc_timeout
         try:
             self.sock.settimeout(10)
             self.sock.connect(ENGINE)
@@ -316,9 +345,9 @@ class Wire:
         self.send({"jsonrpc": "2.0", "id": rpc_id,
                    "error": {"code": -32601, "message": "Client method unavailable"}})
 
-    def call(self, method, params, timeout=25):
+    def call(self, method, params, timeout=None):
         rpc_id = self.request(method, params)
-        expires = time.monotonic() + timeout
+        expires = time.monotonic() + (self.rpc_timeout if timeout is None else timeout)
         while time.monotonic() < expires:
             message = self.receive(max(0.05, expires - time.monotonic()))
             if "method" in message:
@@ -331,7 +360,12 @@ class Wire:
     @staticmethod
     def result(message):
         if "error" in message:
-            raise RpcError(str(message["error"].get("message", "Antigravity 请求失败。")))
+            error = message.get("error") or {}
+            if not isinstance(error, dict):
+                raise RpcError("Antigravity 请求失败。")
+            data = error.get("data")
+            reason = str(data.get("status") or data.get("reason") or "") if isinstance(data, dict) else ""
+            raise RpcError(str(error.get("message", "Antigravity 请求失败。")), error.get("code"), reason)
         return message.get("result") or {}
 
     def acp(self):
@@ -343,22 +377,62 @@ class Wire:
         })
 
 
+def provider_failure(message, code=None):
+    text = message.casefold()
+    if REGION_REASON.casefold() in text or any(value in text for value in ("unsupported region", "region is not supported")):
+        return "region"
+    if code == 401 or any(value in text for value in ("authentication required", "not authenticated", "sign in", "unauthenticated",
+                                                       "not logged in", "invalid_grant", "oauth token expired")):
+        return "authorization"
+    if code == 429 or any(value in text for value in ("resource_exhausted", "quota exceeded", "quota exhausted", "rate limit", "too many requests")):
+        return "quota"
+    if any(value in text for value in ("model not found", "model is not available", "model is unavailable", "unsupported model", "model_not_found")):
+        return "model"
+    if code in (408, 504) or any(value in text for value in ("deadline_exceeded", "timed out", "timeout")):
+        return "timeout"
+    if any(value in text for value in ("econnreset", "econnrefused", "network error", "connection reset", "network unreachable")):
+        return "connection"
+    return None
+
+
+def dialogue_failure(error):
+    if isinstance(error, DialogueIssue):
+        return error.code
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "connection"
+    if isinstance(error, RpcError):
+        return provider_failure(f"{error.reason} {error}", error.code) or "upstream"
+    return "upstream"
+
+
 def auth_required(error):
-    return any(text in str(error).lower() for text in (
-        "authentication required", "not authenticated", "sign in", "unauthenticated",
-    ))
+    return dialogue_failure(error) == "authorization"
+
+
+def split_provider_warning(reply):
+    lines = reply.rstrip().splitlines()
+    if not lines:
+        return None, reply
+    warning = WARNING_LINE.fullmatch(lines[-1])
+    if not warning:
+        return None, reply
+    reason, status, message = warning.groups()
+    code = provider_failure(reason + " " + message, int(status))
+    return (code, "\n".join(lines[:-1]).rstrip()) if code else (None, reply)
 
 
 def probe():
     global engine_result
     with lock:
-        if running:
+        if running or conversation_checking:
             return engine_result or "unknown"
         if login:
             return "authorizing"
         with Wire("acp") as wire:
-            wire.acp()
             try:
+                wire.acp()
                 result = wire.call("session/new", {"cwd": "/home/antigravity/workspaces", "mcpServers": []})
                 if result.get("sessionId"):
                     try:
@@ -386,7 +460,7 @@ def release_login(token):
 def begin_login():
     global login, engine_result
     with lock:
-        if running:
+        if running or conversation_checking:
             raise PublicError("请在任务结束后再授权。", 409)
         if login:
             return {"url": login["url"], "token": login["token"]}
@@ -459,10 +533,10 @@ def capture_results(turn_id, project_id):
     return names
 
 
-def update_turn(turn_id, status, details=None):
+def update_turn(turn_id, status, details=None, failure_code=None, reply=None):
     if status in TERMINAL:
-        execute("UPDATE turns SET status=?, details=?, finished=?, needs_review=? WHERE id=?",
-                (status, details, now(), int(status == "interrupted"), turn_id))
+        execute("UPDATE turns SET status=?, details=?, finished=?, needs_review=?, failure_code=?, reply=coalesce(?,reply) WHERE id=?",
+                (status, details, now(), int(status == "interrupted"), failure_code, reply, turn_id))
     else:
         execute("UPDATE turns SET status=?, details=? WHERE id=?", (status, details, turn_id))
 
@@ -531,12 +605,120 @@ def session_params(project_id):
     return {"cwd": str(root), "mcpServers": []}
 
 
+def configure_model(wire, session_id, session, selected):
+    catalog = catalog_from_session(session)
+    if not selected:
+        return catalog["default"]
+    item = next((entry for entry in catalog["models"] if entry["id"] == selected), None)
+    if not item:
+        raise DialogueIssue("model")
+    if selected != catalog["default"]:
+        try:
+            apply_model(wire, session_id, session, item)
+        except RpcError as error:
+            if dialogue_failure(error) != "upstream":
+                raise
+            raise DialogueIssue("model") from error
+        except ValueError as error:
+            raise DialogueIssue("model") from error
+    return selected
+
+
+def record_failure(turn_id, code, uncertain=False, reply=None, details=None):
+    global engine_result
+    if code == "authorization":
+        with lock:
+            engine_result = "authorization_required"
+    details = details or DIALOGUE_ERRORS[code]
+    if uncertain:
+        details += " 执行结果待核对，请先查看已有成果。"
+    update_turn(turn_id, "interrupted" if uncertain else "failed", details, code, reply)
+
+
+def conversation_test(project_id):
+    global conversation_checking, engine_result
+    with lock:
+        if running or login or conversation_checking:
+            raise PublicError("请等当前任务、账号授权或对话测试结束后再试。", 409)
+        selected = project(project_id)["model"] if project_id is not None else None
+        conversation_checking = True
+    model = selected
+    issue = None
+    try:
+        require_space()
+        with tempfile.TemporaryDirectory(dir=WORK, prefix=".dialog-check-") as cwd, Wire("acp", rpc_timeout=10) as wire:
+            os.chmod(cwd, 0o2770)
+            capabilities = wire.acp()
+            session = wire.call("session/new", {"cwd": cwd, "mcpServers": []})
+            session_id = session.get("sessionId")
+            if not session_id:
+                raise RpcError("No session identifier received")
+            with lock:
+                engine_result = "ready"
+            prompt_pending = False
+            try:
+                model = configure_model(wire, session_id, session, selected)
+                request = wire.request("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": TEST_PROMPT}]})
+                prompt_pending = True
+                response = ""
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    message = wire.receive(max(.05, deadline - time.monotonic()))
+                    method = message.get("method")
+                    if method == "session/request_permission":
+                        wire.respond(message["id"], {"outcome": {"outcome": "cancelled"}})
+                        raise DialogueIssue("no_response")
+                    if method == "session/update" and message.get("params", {}).get("sessionId") == session_id:
+                        update = message["params"].get("update") or {}
+                        if update.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                            raise DialogueIssue("no_response")
+                        if update.get("sessionUpdate") == "agent_message_chunk":
+                            content = update.get("content") or {}
+                            if content.get("type") == "text":
+                                response += str(content.get("text", ""))
+                                if len(response) > 2048:
+                                    raise DialogueIssue("no_response")
+                    elif method and "id" in message:
+                        wire.reject(message["id"])
+                    elif not method and message.get("id") == request:
+                        prompt_pending = False
+                        reason = wire.result(message).get("stopReason")
+                        issue, _ = split_provider_warning(response)
+                        if not issue and (reason != "end_turn" or response.strip() != "PALM_DIALOG_OK"):
+                            issue = "no_response"
+                        break
+                else:
+                    raise TimeoutError()
+            finally:
+                if prompt_pending:
+                    try:
+                        wire.notify("session/cancel", {"sessionId": session_id})
+                    except OSError:
+                        pass
+                if "close" in capabilities.get("agentCapabilities", {}).get("sessionCapabilities", {}):
+                    try:
+                        wire.call("session/close", {"sessionId": session_id}, timeout=3)
+                    except (OSError, RpcError, ValueError):
+                        pass
+    except (OSError, ValueError, RpcError, DialogueIssue) as error:
+        issue = dialogue_failure(error)
+    finally:
+        with lock:
+            if issue == "authorization":
+                engine_result = "authorization_required"
+            conversation_checking = False
+            start_next_queued()
+    return {"ok": issue is None, "code": issue, "message": DIALOGUE_ERRORS[issue] if issue else "模型已正常回复测试消息。",
+            "model": model, "checkedAt": now()}
+
+
 def process_turn(state, record, prompt, attachments):
     global running, engine_result
     buffered = ""
     last_flush = 0.0
     turn_id = state["id"]
     submitted = False
+    tool_activity = False
     try:
         params = session_params(record["project_id"])
         cwd = params["cwd"] if params["cwd"].endswith("/repository") else None
@@ -557,19 +739,10 @@ def process_turn(state, record, prompt, attachments):
             if state["cancel"].is_set():
                 update_turn(turn_id, "cancelled")
                 return
-            catalog = catalog_from_session(session)
             selected_model = state["model"]
-            if selected_model:
-                item = next((entry for entry in catalog["models"] if entry["id"] == selected_model), None)
-                if not item:
-                    raise PublicError("此模型当前不可用，请到模型面板重新选择。", 409)
-                if selected_model != catalog["default"]:
-                    try:
-                        apply_model(wire, session_id, session, item)
-                    except (ValueError, RpcError) as error:
-                        raise PublicError("Google 暂未确认模型或强度切换，请刷新模型列表后再试。", 409) from error
-            elif catalog["default"]:
-                execute("UPDATE turns SET model=? WHERE id=?", (catalog["default"], turn_id))
+            actual_model = configure_model(wire, session_id, session, selected_model)
+            if not selected_model and actual_model:
+                execute("UPDATE turns SET model=? WHERE id=?", (actual_model, turn_id))
             with lock:
                 engine_result = "ready"
             private_root = WORK / record["project_id"]
@@ -591,7 +764,7 @@ def process_turn(state, record, prompt, attachments):
                     wire.notify("session/cancel", {"sessionId": session_id})
                     cancel_at = time.monotonic()
                 if cancel_at and time.monotonic() - cancel_at > 15:
-                    update_turn(turn_id, "interrupted", "执行进程未确认取消，已断开连接。请检查已生成的文件。")
+                    record_failure(turn_id, "timeout", True, details="执行进程未确认取消。")
                     return
                 try:
                     message = wire.receive(0.8)
@@ -600,6 +773,7 @@ def process_turn(state, record, prompt, attachments):
                 method = message.get("method")
                 data = message.get("params", {})
                 if method == "session/request_permission":
+                    tool_activity = True
                     permission(wire, state, message, session_id)
                 elif method == "session/update" and data.get("sessionId") == session_id:
                     update = data.get("update") or {}
@@ -608,8 +782,10 @@ def process_turn(state, record, prompt, attachments):
                         content = update.get("content") or {}
                         if content.get("type") == "text":
                             buffered += str(content.get("text", ""))
-                    elif kind in ("tool_call", "tool_call_update") and update.get("title"):
-                        update_turn(turn_id, "cancelling" if cancel_at else "running", str(update["title"])[:300])
+                    elif kind in ("tool_call", "tool_call_update"):
+                        tool_activity = True
+                        if update.get("title"):
+                            update_turn(turn_id, "cancelling" if cancel_at else "running", str(update["title"])[:300])
                 elif method and "id" in message:
                     wire.reject(message["id"])
                 finished = not method and message.get("id") == request
@@ -621,32 +797,32 @@ def process_turn(state, record, prompt, attachments):
                     reason = wire.result(message).get("stopReason", "")
                     if reason == "cancelled":
                         update_turn(turn_id, "cancelled")
-                    elif reason == "end_turn":
-                        reply = query("SELECT reply FROM turns WHERE id=?", (turn_id,))[0]["reply"]
-                        if reply.strip() == REGION_WARNING:
-                            execute("UPDATE turns SET status='failed', details=?, finished=?, reply='' WHERE id=?",
-                                    (REGION_DETAIL, now(), turn_id))
-                        else:
-                            update_turn(turn_id, "completed")
                     else:
-                        update_turn(turn_id, "stopped", "Antigravity 已结束这一轮：" + str(reason or "未提供原因"))
+                        reply = query("SELECT reply FROM turns WHERE id=?", (turn_id,))[0]["reply"]
+                        issue, partial = split_provider_warning(reply)
+                        if issue:
+                            record_failure(turn_id, issue, tool_activity or bool(partial.strip()), partial)
+                        elif reason == "end_turn" and (reply.strip() or tool_activity):
+                            update_turn(turn_id, "completed")
+                        elif reason == "end_turn":
+                            record_failure(turn_id, "no_response")
+                        elif tool_activity:
+                            record_failure(turn_id, "response_limit" if reason == "max_tokens" else "upstream", True)
+                        elif reason == "max_tokens":
+                            update_turn(turn_id, "stopped", DIALOGUE_ERRORS["response_limit"], "response_limit")
+                        else:
+                            update_turn(turn_id, "stopped", "Antigravity 已结束这一轮，请查看已有回复。", "upstream")
                     return
-            update_turn(turn_id, "interrupted", "本轮运行超时，请检查已有结果。")
+            record_failure(turn_id, "timeout", True)
     except (OSError, ValueError, RpcError, PublicError) as error:
-        if isinstance(error, RpcError) and REGION_REASON.casefold() in str(error).casefold():
-            detail = REGION_DETAIL
-        elif auth_required(error):
-            with lock:
-                engine_result = "authorization_required"
-            detail = "请先完成 Google 账号授权，再发送任务。"
-        elif isinstance(error, PublicError):
-            detail = str(error)
-        else:
+        issue = dialogue_failure(error)
+        if issue == "upstream":
             log.warning("ACP turn failed (%s)", type(error).__name__)
-            detail = "Antigravity 请求未完成。请检查账号和 Mihomo 后重试。"
-        uncertain = submitted and isinstance(error, (OSError, ValueError))
-        update_turn(turn_id, "interrupted" if uncertain else "failed",
-                    "连接中断，执行结果待核对。" if uncertain else detail)
+        reply = (query("SELECT reply FROM turns WHERE id=?", (turn_id,))[0]["reply"] + buffered)[:300000]
+        _, reply = split_provider_warning(reply)
+        buffered = ""
+        uncertain = submitted and (tool_activity or bool(reply.strip()) or isinstance(error, (OSError, ValueError)))
+        record_failure(turn_id, issue, uncertain, reply, str(error) if isinstance(error, PublicError) else None)
     finally:
         try:
             if buffered:
@@ -654,7 +830,11 @@ def process_turn(state, record, prompt, attachments):
         finally:
             with lock:
                 try:
-                    capture_results(turn_id, record["project_id"])
+                    results = capture_results(turn_id, record["project_id"])
+                    if submitted and results:
+                        execute("""UPDATE turns SET status='interrupted', needs_review=1,
+                            details=details || ' 检测到成果文件变化，请先核对。'
+                            WHERE id=? AND status IN ('failed','stopped')""", (turn_id,))
                 finally:
                     running = None
                     start_next_queued()
@@ -662,7 +842,7 @@ def process_turn(state, record, prompt, attachments):
 
 def start_next_queued():
     global running
-    if running or login or engine_result == "authorization_required":
+    if running or login or conversation_checking or engine_result == "authorization_required":
         return
     queued = query("""
         SELECT t.id,t.chat_id,t.prompt,t.attachments,t.model FROM turns t
@@ -815,7 +995,7 @@ def task_history(project_id, before):
     rows = query("""
         SELECT t.rowid AS cursor,t.id,t.chat_id,c.title AS chat_title,
             substr(t.prompt,1,240) AS title,t.status,t.details,t.created,t.started,t.finished,
-            t.model,t.results,t.needs_review FROM turns t JOIN chats c ON c.id=t.chat_id
+            t.model,t.results,t.needs_review,t.failure_code FROM turns t JOIN chats c ON c.id=t.chat_id
         WHERE c.project_id=? AND t.rowid<? ORDER BY t.rowid DESC LIMIT 41
     """, (project_id, row_before))
     items = rows[:40]
@@ -891,9 +1071,11 @@ def state_view(project_id, chat_id, turn_id=None):
             chat_id = next((row["id"] for row in chats if not row["archived"]), None)
         anchor = query("SELECT rowid AS cursor FROM turns WHERE chat_id=? AND id=?", (chat_id, turn_id)) if turn_id and chat_id else []
         turns = query("""
-            SELECT id,prompt,reply,status,details,created,model,needs_review FROM turns
+            SELECT id,prompt,reply,status,details,created,model,needs_review,attachments,failure_code FROM turns
             WHERE chat_id=? AND rowid<=? ORDER BY rowid DESC LIMIT 100
         """, (chat_id, anchor[0]["cursor"] if anchor else 2**63-1))[::-1] if chat_id else []
+        for turn in turns:
+            turn["attachments"] = json.loads(turn["attachments"])
         review_count = query("""
             SELECT count(*) AS total FROM turns t JOIN chats c ON t.chat_id=c.id
             WHERE c.project_id=? AND t.needs_review=1
@@ -910,6 +1092,7 @@ def state_view(project_id, chat_id, turn_id=None):
             "permission": permission_view,
             "queued": query("SELECT count(*) AS size FROM turns WHERE status='queued'")[0]["size"],
             "engine": "authorizing" if login else (engine_result or "unknown"),
+            "conversationChecking": conversation_checking,
         }
 
 
@@ -1060,6 +1243,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(action(body.get("turn"), body, cancel=True))
             if path == "/api/antigravity/engine/check":
                 return self.send_json({"engine": probe()})
+            if path == "/api/antigravity/engine/test-conversation":
+                return self.send_json(conversation_test(body.get("project")))
             if path == "/api/antigravity/engine/login":
                 return self.send_json(begin_login())
             if path == "/api/antigravity/engine/authorize":

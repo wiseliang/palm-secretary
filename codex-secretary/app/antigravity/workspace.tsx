@@ -9,7 +9,7 @@ import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { downloadHref, exportHref, post, upload, type FileItem, type Turn, type WorkspaceError } from './api';
+import { downloadHref, exportHref, post, upload, type ConversationTest, type FailureCode, type FileItem, type Turn, type WorkspaceError } from './api';
 import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
 import { useWorkspace } from './use-workspace';
 import { ExportLink, ModelsPanel, SearchPanel, TasksPanel, UsagePanel, statusText } from './management';
@@ -23,6 +23,16 @@ const suggestions = [
 type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat' | 'tools' | 'tasks' | 'search' | 'models' | 'usage' | 'handoffs' | 'rename-project' | 'rename-chat';
 type Notice = { text: string; error?: boolean };
 const emptyNames: string[] = [];
+const recoveryLinks: Partial<Record<FailureCode, { panel: Panel; label: string }>> = {
+  authorization: { panel: 'account', label: '检查 Google 账号' },
+  region: { panel: 'account', label: '打开对话测试' },
+  quota: { panel: 'usage', label: '查看余额与配额' },
+  model: { panel: 'models', label: '重新选择模型' },
+  timeout: { panel: 'account', label: '打开对话测试' },
+  connection: { panel: 'account', label: '打开对话测试' },
+  upstream: { panel: 'account', label: '打开对话测试' },
+  no_response: { panel: 'account', label: '打开对话测试' },
+};
 
 function NoticeLine({ notice }: { notice: Notice | null }) {
   return notice && (
@@ -62,11 +72,14 @@ const Reply = memo(function Reply({ text, projectId, files }: { text: string; pr
   );
 });
 
-const TurnView = memo(function TurnView({ turn, projectId, files, onCancel, onRetry }: {
+const TurnView = memo(function TurnView({ turn, projectId, files, onCancel, onRetry, onRecovery }: {
   turn: Turn; projectId: string | null; files: FileItem[]; onCancel: (id: string) => void;
-  onRetry?: (prompt: string) => void;
+  onRetry?: (turn: Turn) => void;
+  onRecovery: (panel: Panel) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const nextStep = turn.needs_review ? { panel: 'tasks' as const, label: '先核对任务成果' }
+    : turn.failure_code ? recoveryLinks[turn.failure_code] : undefined;
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1800);
@@ -84,9 +97,12 @@ const TurnView = memo(function TurnView({ turn, projectId, files, onCancel, onRe
             </div>
             {turn.reply && <Reply text={turn.reply} projectId={projectId} files={files} />}
             {turn.details && turn.status !== 'completed' && <p className="ag-turn-detail">{turn.details}</p>}
-            {onRetry && !turn.needs_review && ['interrupted', 'failed'].includes(turn.status) && (
-              <button type="button" className="ag-link-button" onClick={() => onRetry(turn.prompt)}>复制到输入框重试</button>
-            )}
+            {(nextStep || onRetry && !turn.needs_review && ['interrupted', 'failed', 'stopped'].includes(turn.status)) &&
+              <div className="ag-panel-actions">
+                {nextStep && <button type="button" className="ag-link-button" onClick={() => onRecovery(nextStep.panel)}>{nextStep.label}</button>}
+                {onRetry && !turn.needs_review && ['interrupted', 'failed', 'stopped'].includes(turn.status) &&
+                  <button type="button" className="ag-link-button" onClick={() => onRetry(turn)}>带原内容和附件重试</button>}
+              </div>}
             {turn.status === 'queued' && <button type="button" className="ag-link-button" onClick={() => onCancel(turn.id)}>取消排队</button>}
             {turn.reply && (
               <button type="button" className="ag-icon-button ag-copy" aria-label={copied ? '已复制' : '复制回复'}
@@ -142,8 +158,10 @@ export default function Workspace() {
   const inFlight = useRef(false);
   const [filesTab, setFilesTab] = useState<'inbox' | 'outbox'>('inbox');
   const [picks, setPicks] = useState<Record<string, string[]>>({});
+  const [retryPicks, setRetryPicks] = useState<Record<string, string[]>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loginLink, setLoginLink] = useState<LoginLink | null>(null);
+  const [lastTest, setLastTest] = useState<{ scope: string; result: ConversationTest }>();
   const shell = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
@@ -152,8 +170,12 @@ export default function Workspace() {
   const sendId = useRef<{ signature: string; id: string } | null>(null);
   const projectId = data?.projectId ?? null;
   const chatId = data?.chatId ?? null;
-  const selected = projectId ? picks[projectId] ?? emptyNames : emptyNames;
   const activeProject = data?.projects.find((item) => item.id === projectId);
+  const retrySelection = chatId ? retryPicks[chatId] : undefined;
+  const selected = retrySelection ?? (projectId ? picks[projectId] ?? emptyNames : emptyNames);
+  const availableNames = new Set(data?.inbox.map((item) => item.name));
+  const missing = selected.filter((name) => !availableNames.has(name));
+  const testScope = JSON.stringify([projectId, activeProject?.model]);
   const activeChat = data?.chats.find((item) => item.id === chatId);
   const archived = Boolean(activeProject?.archived || activeChat?.archived);
   const focusedTurn = data?.focusedTurn;
@@ -250,10 +272,15 @@ export default function Workspace() {
 
   function toggleFile(name: string) {
     if (!projectId || !isCurrent(projectId, chatId)) return;
-    setPicks((previous) => {
-      const current = previous[projectId] ?? [];
-      return { ...previous, [projectId]: current.includes(name) ? current.filter((item) => item !== name) : [...current, name] };
-    });
+    updatePicks((current) => current.includes(name) ? current.filter((item) => item !== name) : [...current, name]);
+  }
+
+  function updatePicks(update: (current: string[]) => string[]) {
+    if (chatId && retrySelection) {
+      setRetryPicks((previous) => ({ ...previous, [chatId]: update(previous[chatId] ?? emptyNames) }));
+    } else if (projectId) {
+      setPicks((previous) => ({ ...previous, [projectId]: update(previous[projectId] ?? emptyNames) }));
+    }
   }
 
   function addFiles(files: File[]) {
@@ -268,9 +295,7 @@ export default function Workspace() {
         }
         setNotice({ text: added.length === 1 ? '附件已上传。' : `已上传 ${added.length} 个附件。` });
       } finally {
-        if (added.length) setPicks((previous) => ({
-          ...previous, [projectId]: Array.from(new Set([...(previous[projectId] ?? []), ...added])),
-        }));
+        if (added.length) updatePicks((current) => Array.from(new Set([...current, ...added])));
         await refresh();
       }
     });
@@ -314,7 +339,7 @@ export default function Workspace() {
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!chatId || !draft.trim() || !ready || archived || focusedTurn || !isCurrent(projectId, chatId)) return;
+    if (!chatId || !draft.trim() || !ready || archived || focusedTurn || missing.length || !isCurrent(projectId, chatId)) return;
     const signature = JSON.stringify([chatId, draft, selected]);
     if (sendId.current?.signature !== signature) {
       sendId.current = { signature, id: crypto.randomUUID().replaceAll('-', '') };
@@ -324,9 +349,28 @@ export default function Workspace() {
       await post('turns', { chat: chatId, text: draft, attachments: selected, requestId });
       sendId.current = null;
       setDrafts((previous) => ({ ...previous, [chatId]: previous[chatId] === draft ? '' : previous[chatId] }));
+      if (retrySelection) setRetryPicks((previous) => {
+        if (previous[chatId] !== retrySelection) return previous;
+        const updated = { ...previous };
+        delete updated[chatId];
+        return updated;
+      });
       followTail.current = true;
       await refresh();
     });
+  }
+
+  function retry(turn: Turn) {
+    if (!chatId || !isCurrent(projectId, chatId) || turn.needs_review || pending) return;
+    if (draft.trim() && draft !== turn.prompt) {
+      setNotice({ text: '请先保存、发送或清空当前输入框的草稿，再恢复这条任务。', error: true });
+      return;
+    }
+    setDraft(turn.prompt);
+    setRetryPicks((previous) => ({ ...previous, [chatId]: [...new Set(turn.attachments ?? emptyNames)] }));
+    setNotice({ text: '原任务已填入，确认内容和附件后发送。' });
+    if (focusedTurn) void refresh({ projectId, chatId });
+    else composer.current?.focus();
   }
 
   function cancel(turn: string) {
@@ -356,7 +400,7 @@ export default function Workspace() {
   const signedOut = fault?.status === 401;
   const showWorkspace = Boolean(data && !signedOut);
   const navPanel = panel === 'tasks' || panel === 'files' || panel === 'handoffs' ? panel : null;
-  const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : '等待授权';
+  const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : data?.engine === 'unknown' ? '待检查连接' : '等待授权';
 
   return (
     <div className="ag-shell" data-workspace={showWorkspace} ref={shell}>
@@ -403,12 +447,9 @@ export default function Workspace() {
               if (pane) followTail.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 100;
             }}>
               <div className="ag-timeline-inner">
-                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox} onCancel={cancel} onRetry={archived ? undefined : (text) => {
-                  if (!isCurrent(projectId, chatId)) return;
-                  setDraft(text);
-                  if (focusedTurn) void refresh({ projectId, chatId });
-                  else composer.current?.focus();
-                }} />) :
+                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox}
+                  onCancel={cancel} onRecovery={openPanel} onRetry={archived ? undefined : retry} />) :
+                  data.engine === 'unknown' ? <EmptyConversation title="检查 Antigravity 连接" text="目前无法确认 Google 登录状态。" action="查看对话状态" onAction={() => openPanel('account')} /> :
                   !ready ? <EmptyConversation title="连接你的 Antigravity" text="用自己的 Google 账号授权一次，之后可以在手机上直接发任务。" action="连接 Google 账号" onAction={() => openPanel('account')} /> :
                   !projectId ? <EmptyConversation title="新建一个项目" text="在项目里保存对话、附件和生成的文件。" action="新建项目" onAction={() => openPanel('project')} /> :
                   !chatId ? <EmptyConversation title="开始一段对话" text="新建对话，继续处理这个项目里的文件和任务。" action="新建对话" onAction={() => openPanel('chat')} /> :
@@ -444,9 +485,11 @@ export default function Workspace() {
                   </section>
                 )}
                 {chatId && !archived && !focusedTurn && <form className="ag-composer" onSubmit={submit}>
+                  {!!missing.length && <p className="ag-missing" role="status">原附件已找不到。发送前请移除标记的附件，或重新上传同名文件。</p>}
                   {!!selected.length && <div className="ag-attachments" aria-label="已选附件">
                     {selected.map((name) => <button type="button" className="ag-attachment" key={name} onClick={() => toggleFile(name)}
-                      aria-label={`移除附件 ${name}`}><Paperclip size={15} /><span>{name}</span><X size={14} /></button>)}
+                      data-missing={!availableNames.has(name)} aria-label={`移除附件 ${name}`}>
+                      <Paperclip size={15} /><span>{!availableNames.has(name) ? '缺失 · ' : ''}{name}</span><X size={14} /></button>)}
                   </div>}
                   <textarea ref={composer} aria-label="任务内容" rows={2} maxLength={50000} disabled={switching} value={draft} onChange={(event) => setDraft(event.currentTarget.value)}
                     placeholder={ready ? '给 Antigravity 发任务…' : '连接 Google 账号后发任务'} onKeyDown={(event) => {
@@ -457,8 +500,8 @@ export default function Workspace() {
                     <button type="button" className="ag-icon-button" aria-label="切换模型" disabled={switching || !ready} onClick={() => openPanel('models')}><SlidersHorizontal size={20} /></button>
                     <span className="ag-composer-spacer" />
                     {currentJob && <button type="button" className="ag-button ag-stop" onClick={() => cancel(currentJob.id)} disabled={switching || Boolean(pending)}><Stop size={15} weight="fill" />停止</button>}
-                    <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || switching || !draft.trim() || Boolean(pending)}>
-                      <ArrowUp size={18} />{data.active ? '加入队列' : '发送任务'}
+                    <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || switching || !draft.trim() || Boolean(pending) || Boolean(missing.length)}>
+                      <ArrowUp size={18} />{data.active || data.conversationChecking ? '加入队列' : '发送任务'}
                     </button>
                   </div>
                 </form>}
@@ -474,7 +517,14 @@ export default function Workspace() {
           {panel === 'projects' && <ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} />}
           {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
             onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} readOnly={!!activeProject?.archived} onDelete={removeFile} />}
-          {panel === 'account' && <AccountPanel ready={ready} link={loginLink} busy={pending === 'account'}
+          {panel === 'account' && <AccountPanel engine={data.engine} link={loginLink} busy={Boolean(pending)}
+            onQuota={() => openPanel('usage')} onModels={projectId && !activeProject?.archived ? () => openPanel('models') : undefined}
+            testing={pending === 'test' || Boolean(data.conversationChecking)} test={lastTest?.scope === testScope ? lastTest.result : undefined}
+            onTest={() => void run('test', async () => {
+              const result = await post<ConversationTest>('engine/test-conversation', { project: projectId });
+              setLastTest({ scope: testScope, result });
+              await refresh();
+            })}
             onCheck={() => void run('account', async () => { await post('engine/check', {}); await refresh(); })}
             onGenerate={() => void run('account', async () => {
               const result = await post<LoginLink | { already: true }>('engine/login', {});

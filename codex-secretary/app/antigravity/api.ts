@@ -1,5 +1,7 @@
 export type Engine = 'unknown' | 'authorization_required' | 'authorizing' | 'ready';
 export type TurnStatus = 'queued' | 'running' | 'waiting' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'stopped';
+export type FailureCode = 'authorization' | 'region' | 'quota' | 'model' | 'timeout' | 'connection' | 'upstream' | 'no_response' | 'response_limit' | 'interrupted';
+export type ConversationTest = { ok: boolean; model: string | null; code: FailureCode | null; message: string; checkedAt: number };
 
 export type Project = { id: string; name: string; archived?: number; model?: string | null };
 export type Chat = { id: string; title: string; updated: number; archived?: number };
@@ -13,6 +15,8 @@ export type Turn = {
   created: number;
   model?: string | null;
   needs_review?: number;
+  attachments?: string[];
+  failure_code?: FailureCode | null;
 };
 export type Approval = {
   id: string;
@@ -33,6 +37,7 @@ export type Snapshot = {
   engine: Engine;
   reviewCount?: number;
   focusedTurn?: string | null;
+  conversationChecking?: boolean;
 };
 export type Scope = { projectId: string | null; chatId: string | null; turnId?: string | null };
 

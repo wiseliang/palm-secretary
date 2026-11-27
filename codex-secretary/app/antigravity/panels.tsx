@@ -5,7 +5,7 @@ import {
   FolderOpen, Paperclip, Plus, X,
 } from '@phosphor-icons/react';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { canPreview, downloadHref, previewHref, type FileItem, type Snapshot } from './api';
+import { canPreview, downloadHref, previewHref, type ConversationTest, type Engine, type FileItem, type Snapshot } from './api';
 
 export function Dialog({ title, wide, onClose, children }: {
   title: string; wide?: boolean; onClose: () => void; children: ReactNode;
@@ -171,10 +171,12 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
 
 export type LoginLink = { url: string; token: string };
 
-export function AccountPanel({ ready, link, busy, onCheck, onGenerate, onAuthorize, onCopy }: {
-  ready: boolean; link: LoginLink | null; busy: boolean;
-  onCheck: () => void; onGenerate: () => void; onAuthorize: (code: string) => void; onCopy: (text: string) => void;
+export function AccountPanel({ engine, link, busy, testing, test, onTest, onCheck, onGenerate, onAuthorize, onCopy, onQuota, onModels }: {
+  engine: Engine; link: LoginLink | null; busy: boolean; testing: boolean; test?: ConversationTest;
+  onTest: () => void; onCheck: () => void; onGenerate: () => void; onAuthorize: (code: string) => void; onCopy: (text: string) => void;
+  onQuota: () => void; onModels?: () => void;
 }) {
+  const ready = engine === 'ready';
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -186,14 +188,27 @@ export function AccountPanel({ ready, link, busy, onCheck, onGenerate, onAuthori
   }
   return (
     <div className="ag-account-panel">
-      <p className="ag-muted">{ready ? '服务器已登录 Antigravity。手机可以直接发送任务。' :
-        '首次授权请在能访问 Google 的设备上完成。以后可在手机上直接发任务。'}</p>
+      <p className="ag-muted">{ready ? 'Google 账号已连接。可测试当前模型是否能正常回复。' : engine === 'unknown' ?
+        '登录状态待确认。先点「检查登录」。' : '首次授权请在能访问 Google 的设备上完成。以后可在手机上直接发任务。'}</p>
       <div className="ag-panel-actions">
         {!ready && <button className="ag-button ag-primary" type="button" onClick={onGenerate} disabled={busy}>
           {link ? '重新获取授权链接' : '生成 Google 授权链接'}
         </button>}
         <button className="ag-button" type="button" onClick={onCheck} disabled={busy}><ArrowClockwise size={18} />检查登录</button>
       </div>
+      {(ready || test) && <section className="ag-conversation-test" aria-label="对话状态">
+        <h3>对话状态</h3>
+        <p className="ag-muted">测试使用当前项目的模型，发送一条简短消息并计入模型用量。</p>
+        {test && <div role="status" className="ag-test-result" data-ok={test.ok}>
+          <strong>{test.ok ? '对话可用' : '测试未通过'}</strong>
+          <p>{test.message}</p>
+          <p className="ag-muted">{test.model && <>{test.model} · </>}{new Date(test.checkedAt * 1000).toLocaleString('zh-CN')}</p>
+          {test.code === 'quota' && <button type="button" className="ag-link-button" onClick={onQuota}>查看余额与配额</button>}
+          {test.code === 'model' && onModels && <button type="button" className="ag-link-button" onClick={onModels}>重新选择模型</button>}
+        </div>}
+        {ready && <button type="button" className="ag-button ag-primary" onClick={onTest} disabled={busy || testing}>
+          {testing ? '正在测试…' : '测试对话'}</button>}
+      </section>}
       {!!link && !ready && (
         <>
           <div className="ag-panel-actions ag-oauth-link">

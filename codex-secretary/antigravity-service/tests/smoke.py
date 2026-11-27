@@ -30,7 +30,7 @@ class UnixConnection(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
-def fixture(client, workspaces):
+def fixture(client, workspaces, diagnosis):
     with client, client.makefile("rwb") as wire:
         def read():
             return json.loads(wire.readline())
@@ -41,6 +41,11 @@ def fixture(client, workspaces):
 
         def response(request, value):
             write({"jsonrpc": "2.0", "id": request["id"], "result": value})
+
+        def chunk(session_id, text):
+            write({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+            }})
 
         try:
             assert read()["mode"] == "acp"
@@ -73,6 +78,18 @@ def fixture(client, workspaces):
             assert prompt["method"] == "session/prompt"
             session_id = prompt["params"]["sessionId"]
             name = prompt["params"]["prompt"][0]["text"]
+            if "PALM_DIALOG_OK" in name:
+                assert method == "session/new" and job_dir.name.startswith(".dialog-check-") and not list(job_dir.iterdir())
+                if diagnosis.get("quota"):
+                    write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 429, "message": "Quota exhausted"}})
+                else:
+                    chunk(session_id, "PALM_DIA")
+                    chunk(session_id, "LOG_OK")
+                    response(prompt, {"stopReason": "end_turn"})
+                close = read()
+                assert close["method"] == "session/close"
+                response(close, {})
+                return
             if name.startswith("stop"):
                 cancel = read()
                 assert cancel["method"] == "session/cancel"
@@ -93,13 +110,17 @@ def fixture(client, workspaces):
             if name.startswith("region RPC"):
                 write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 400, "message": REGION_REASON}})
                 return
+            if name.startswith("login expired"):
+                write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 401, "message": "Sign in"}})
+                return
+            if name.startswith("partial error"):
+                (job_dir / "outbox" / "部分成果.txt").write_text("部分")
+                chunk(session_id, "已有部分结果\n")
+                write({"jsonrpc": "2.0", "id": prompt["id"], "error": {"code": 504, "message": "deadline exceeded"}})
+                return
             chunks = (REGION_WARNING[:35], REGION_WARNING[35:]) if name.startswith("region stream") else ("收到",)
-            for chunk in chunks:
-                write({"jsonrpc": "2.0", "method": "session/update", "params": {
-                    "sessionId": session_id, "update": {
-                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk},
-                    },
-                }})
+            for text in chunks:
+                chunk(session_id, text)
             response(prompt, {"stopReason": "end_turn"})
         except (BrokenPipeError, json.JSONDecodeError):
             return
@@ -115,11 +136,12 @@ def main():
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(engine))
         listener.listen()
+        diagnosis = {}
 
         def serve_fixture():
             while True:
                 conn, _ = listener.accept()
-                threading.Thread(target=fixture, args=(conn, work), daemon=True).start()
+                threading.Thread(target=fixture, args=(conn, work, diagnosis), daemon=True).start()
 
         threading.Thread(target=serve_fixture, daemon=True).start()
         env = {**os.environ, "STATE_DIRECTORY": str(state), "PALM_AGY_WORK": str(work),
@@ -193,6 +215,14 @@ def main():
             wait_for(lambda snapshot: not snapshot["active"] and any(
                 row["id"] == "2" * 32 and row["status"] == "completed" and row["reply"] == "收到"
                 for row in snapshot["turns"]))
+            before = request("GET", "state")["turns"]
+            probe = request("POST", "engine/test-conversation", {"project": project})
+            assert probe["ok"] and probe["model"] == "sample-low" and probe["code"] is None
+            diagnosis["quota"] = True
+            limited = request("POST", "engine/test-conversation", {"project": project})
+            assert not limited["ok"] and limited["code"] == "quota"
+            assert request("GET", "state")["turns"] == before
+            assert not list(work.glob(".dialog-check-*"))
             download = "download?" + urlencode({"project": project, "name": "结果.txt"})
             assert request("GET", download, raw=True) == "完成".encode()
             assert request("GET", download.replace("download?", "preview?"), raw=True) == "完成".encode()
@@ -219,7 +249,19 @@ def main():
                 request("POST", "turns", {**turn, "text": text, "requestId": request_id}, code=202)
                 failed = wait_for(lambda snapshot: next((item for item in snapshot["turns"]
                     if item["id"] == request_id and item["status"] == "failed"), None))
-                assert not failed["reply"] and "当前地区不受支持" in failed["details"]
+                assert not failed["reply"] and "当前地区不受支持" in failed["details"] and failed["failure_code"] == "region"
+                assert failed["attachments"] == ["输入.txt"]
+            request("POST", "turns", {**turn, "text": "partial error", "requestId": "b" * 32}, code=202)
+            uncertain = wait_for(lambda snapshot: not snapshot["active"] and next((item for item in snapshot["turns"]
+                if item["id"] == "b" * 32 and item["status"] == "interrupted"), None))
+            assert uncertain["needs_review"] and uncertain["reply"].strip() == "已有部分结果" and uncertain["failure_code"] == "timeout"
+            assert request("POST", "tasks/review", {"id": "b" * 32})["results"] == ["部分成果.txt"]
+            request("POST", "tasks/review", {"id": "b" * 32, "confirmed": True})
+            request("POST", "turns", {**turn, "text": "login expired", "requestId": "c" * 32}, code=202)
+            expired = wait_for(lambda snapshot: snapshot["engine"] == "authorization_required" and next((item for item in snapshot["turns"]
+                if item["id"] == "c" * 32 and item["status"] == "failed"), None))
+            assert expired["failure_code"] == "authorization"
+            assert request("POST", "engine/check", {})["engine"] == "ready"
             process.terminate()
             process.wait(timeout=5)
             web.unlink(missing_ok=True)
@@ -236,13 +278,13 @@ def main():
             migrated = next(item for item in check["turns"] if item["id"] == "a" * 32)
             assert migrated["status"] == "failed" and not migrated["reply"] and "当前地区不受支持" in migrated["details"]
             inspection = request("POST","tasks/review",{"id":"6"*32})
-            assert inspection["needsReview"] and inspection["results"]==["结果.txt"]
+            assert inspection["needsReview"] and sorted(inspection["results"])==sorted(["结果.txt", "部分成果.txt"])
             request("POST","tasks/review",{"id":"6"*32,"confirmed":True})
             wait_for(lambda snapshot: not snapshot["active"] and any(
                 item["id"] == "7" * 32 and item["status"] == "completed" for item in snapshot["turns"]))
             request("POST","files/delete",{"project":project,"kind":"inbox","name":"输入.txt"})
             assert not (work/project/"inbox"/"输入.txt").exists()
-            print("Files, previews, delete, permissions, queue, archive, models, search, export, restart recovery and Google region failures passed.")
+            print("Dialog isolation, OAuth and quota diagnostics, region classifications, attachment recovery and task reconciliation passed.")
         finally:
             process.terminate()
             process.wait(timeout=5)
