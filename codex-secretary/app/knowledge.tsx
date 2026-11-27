@@ -204,7 +204,8 @@ export default function Knowledge({ onReference, referenceTarget, replacingRefer
   return <section className="kb" aria-label="知识库">
     <header className="kb-header">
       <div className="kb-heading"><BookOpen size={25} /><h2>知识库</h2><span>{index ? `${index.total} 篇笔记` : '你的 Obsidian 笔记'}</span></div>
-      <div className="kb-actions"><button className="kb-mobile-directory" onClick={() => setDrawer(v => !v)} aria-expanded={drawer} aria-controls="kb-directory"><List size={18} />目录</button><button onClick={() => { setBusy(true); setReload(v => v + 1); }} disabled={busy} aria-label="刷新知识库"><ArrowClockwise size={18} /><span>{busy ? '读取中' : '刷新'}</span></button></div>
+      <div className="kb-actions"><button className="kb-mobile-directory" type="button" aria-label="搜索笔记" aria-controls="kb-directory"
+        onClick={() => { setDrawer(true); requestAnimationFrame(() => searchInput.current?.focus()); }}><MagnifyingGlass size={18} />搜索</button><button className="kb-mobile-directory" onClick={() => setDrawer(v => !v)} aria-expanded={drawer} aria-controls="kb-directory"><List size={18} />目录</button><button onClick={() => { setBusy(true); setReload(v => v + 1); }} disabled={busy} aria-label="刷新知识库"><ArrowClockwise size={18} /><span>{busy ? '读取中' : '刷新'}</span></button></div>
     </header>
     {error && <div className="kb-alert" role="alert">{error}<button onClick={() => setReload(v => v + 1)}>重试</button></div>}
     {index?.warnings.map(warning => <div className="kb-alert" key={warning}>{warning}</div>)}

@@ -463,9 +463,17 @@
 
 .palm-antigravity-link { text-decoration: none; }
 @media (max-width: 759px) {
-  .mobile-tabs { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .mobile-tabs .palm-antigravity-link {
-    min-height: 40px;
+  :root { --mobile-tabs-height: 52px; }
+  .mobile-tabs.palm-engine-tabs {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-rows: 44px;
+    gap: 4px;
+    padding: 3px 10px 4px;
+  }
+  .palm-engine-tabs > :is(button, a) {
+    min-width: 0;
+    min-height: 44px;
+    height: 44px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -476,4 +484,10 @@
     font-size: 10px;
     font-weight: 700;
   }
+}
+
+@media (max-width: 520px) {
+  .panel-stage .file-list article { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .panel-stage .file-list article > div:last-child { width: auto; flex-wrap: wrap; justify-content: end; }
+  .panel-stage .file-list :is(a, button) { width: auto; min-width: 44px; white-space: nowrap; }
 }

@@ -184,3 +184,8 @@
   .knowledge-reference-prompts button { min-height: 36px; }
   .knowledge-reference-card pre { max-height: 130px; }
 }
+
+
+@media (max-width: 360px) {
+  .kb-actions button[aria-label="刷新知识库"] span { display: none; }
+}

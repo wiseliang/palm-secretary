@@ -2891,6 +2891,10 @@ export default function Home() {
     }
     setPassword("");
     setNotice("");
+    if (new URLSearchParams(window.location.search).get("returnTo") === "/antigravity") {
+      window.location.assign("/antigravity");
+      return;
+    }
     setAuthenticated(true);
   }
 
@@ -4102,7 +4106,7 @@ export default function Home() {
           <div className="login-seal">掌</div>
           <p className="eyebrow">私人空间</p>
           <h1>掌心助理</h1>
-          <p className="login-intro">从手机安全访问服务器上的 Codex。</p>
+          <p className="login-intro">从手机使用 Codex 和 Antigravity。</p>
           <form onSubmit={login}>
             <label htmlFor="password">访问密码</label>
             <input
@@ -4444,9 +4448,9 @@ export default function Home() {
             </button>
           </div>
         </header>
-        <nav className="mobile-tabs">
+        <nav className="mobile-tabs palm-engine-tabs">
           <button
-            className={view === "chat" ? "active" : ""}
+            className={view === "chat" ? "active" : ""} aria-current={view === "chat" ? "page" : undefined}
             onClick={() => setView("chat")}
           >
             <ChatCircleDots
@@ -4456,7 +4460,7 @@ export default function Home() {
             <span>任务</span>
           </button>
           <button
-            className={view === "history" ? "active" : ""}
+            className={view === "history" ? "active" : ""} aria-current={view === "history" ? "page" : undefined}
             onClick={() => setView("history")}
           >
             <ClockCounterClockwise
@@ -4466,7 +4470,7 @@ export default function Home() {
             <span>历史</span>
           </button>
           <button
-            className={view === "files" ? "active" : ""}
+            className={view === "files" ? "active" : ""} aria-current={view === "files" ? "page" : undefined}
             onClick={() => setView("files")}
           >
             <FolderOpen
@@ -4475,7 +4479,7 @@ export default function Home() {
             />
             <span>文件</span>
           </button>
-          <button className={view === "knowledge" ? "active" : ""} onClick={() => setView("knowledge")}><BookOpen size={18} weight={view === "knowledge" ? "fill" : "regular"} /><span>知识库</span></button>
+          <button className={view === "knowledge" ? "active" : ""} aria-current={view === "knowledge" ? "page" : undefined} onClick={() => setView("knowledge")}><BookOpen size={18} weight={view === "knowledge" ? "fill" : "regular"} /><span>知识库</span></button>
           <Link className="palm-antigravity-link" prefetch={false} href="/antigravity" aria-label="打开 Antigravity"><Sparkle size={18} /><span>Antigravity</span></Link>
         </nav>
         {view === "knowledge" && <Knowledge onReference={stageKnowledgeReference} referenceTarget={`${activeProject?.name || '当前项目'}的${threadId ? '当前对话' : '新对话'}`} replacingReference={Boolean(referenceDraft.reference)} />}

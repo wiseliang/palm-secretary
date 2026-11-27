@@ -8,7 +8,7 @@ import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { post, upload, type Turn, type TurnStatus, type WorkspaceError } from './api';
+import { downloadHref, post, upload, type FileItem, type Turn, type TurnStatus, type WorkspaceError } from './api';
 import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
 import { useWorkspace } from './use-workspace';
 
@@ -17,8 +17,8 @@ const statusText: Record<TurnStatus, string> = {
   completed: '已完成', failed: '执行失败', cancelled: '已停止', interrupted: '已中断', stopped: '已结束',
 };
 const suggestions = [
-  { label: '整理资料', text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
-  { label: '写一份待办', text: '请写一份三条以内的今日待办示例，保存为「今日待办.txt」并放入 outbox。' },
+  { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
+  { label: '写一份待办', requiresFiles: false, text: '请写一份三条以内的今日待办示例，保存为「今日待办.txt」并放入 outbox。' },
 ] as const;
 
 type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat';
@@ -33,20 +33,45 @@ function NoticeLine({ notice }: { notice: Notice | null }) {
   );
 }
 
-const Reply = memo(function Reply({ text }: { text: string }) {
+function resultName(href: string | undefined, files: FileItem[]) {
+  if (!href || !/^(?:\.\/)?outbox\//.test(href)) return;
+  try {
+    const name = decodeURIComponent(href.replace(/^(?:\.\/)?outbox\//, ''));
+    return files.some((file) => file.name === name) ? name : undefined;
+  } catch {
+    return;
+  }
+}
+
+const Reply = memo(function Reply({ text, projectId, files }: { text: string; projectId: string | null; files: FileItem[] }) {
   return (
     <div className="ag-markdown">
       <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
-        a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-        // Generated files are served by the authenticated file center.
-        img: ({ alt }) => alt ? <span>{alt}</span> : null,
+        a: ({ children, href }) => {
+          const name = resultName(href, files);
+          if (projectId && name) return <a href={downloadHref(projectId, name)} download={name}>{children}</a>;
+          if (href && /^(?:\.\/)?outbox\//.test(href)) return <span>{children}</span>;
+          return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+        },
+        img: ({ alt, src }) => {
+          const name = resultName(typeof src === 'string' ? src : undefined, files);
+          if (projectId && name) return <a href={downloadHref(projectId, name)} download={name}>{alt || name}</a>;
+          return alt ? <span>{alt}</span> : null;
+        },
       }}>{text}</Markdown>
     </div>
   );
 });
 
-const TurnView = memo(function TurnView({ turn, onCancel }: { turn: Turn; onCancel: (id: string) => void }) {
+const TurnView = memo(function TurnView({ turn, projectId, files, onCancel }: {
+  turn: Turn; projectId: string | null; files: FileItem[]; onCancel: (id: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
   return (
     <article className="ag-turn" aria-label="一轮对话">
       <div className="ag-user-message"><p>{turn.prompt}</p></div>
@@ -57,7 +82,7 @@ const TurnView = memo(function TurnView({ turn, onCancel }: { turn: Turn; onCanc
             <div className="ag-answer-label"><strong>Antigravity</strong>
               {turn.status !== 'completed' && <span data-status={turn.status}>{statusText[turn.status]}</span>}
             </div>
-            {turn.reply && <Reply text={turn.reply} />}
+            {turn.reply && <Reply text={turn.reply} projectId={projectId} files={files} />}
             {turn.details && turn.status !== 'completed' && <p className="ag-turn-detail">{turn.details}</p>}
             {turn.status === 'queued' && <button type="button" className="ag-link-button" onClick={() => onCancel(turn.id)}>取消排队</button>}
             {turn.reply && (
@@ -79,7 +104,7 @@ const TurnView = memo(function TurnView({ turn, onCancel }: { turn: Turn; onCanc
 });
 
 function EmptyConversation({ title, text, action, onAction, onDraft }: {
-  title: string; text: string; action?: string; onAction?: () => void; onDraft?: (value: string) => void;
+  title: string; text: string; action?: string; onAction?: () => void; onDraft?: (value: string, requiresFiles: boolean) => void;
 }) {
   return (
     <div className="ag-empty">
@@ -91,7 +116,7 @@ function EmptyConversation({ title, text, action, onAction, onDraft }: {
         <div className="ag-suggestions">
           {suggestions.map((suggestion) => (
             <button type="button" className="ag-button" key={suggestion.label}
-              onClick={() => onDraft(suggestion.text)}>{suggestion.label}</button>
+              onClick={() => onDraft(suggestion.text, suggestion.requiresFiles)}>{suggestion.label}</button>
           ))}
         </div>
       )}
@@ -104,7 +129,7 @@ function messageFor(error: unknown) {
 }
 
 export default function Workspace() {
-  const { data, fault, refresh } = useWorkspace();
+  const { data, fault, refresh, switching, isCurrent } = useWorkspace();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -134,8 +159,10 @@ export default function Workspace() {
     const resize = () => {
       if (window.matchMedia('(max-width: 759px)').matches && viewport.scale === 1) {
         element.style.setProperty('--ag-viewport', `${viewport.height}px`);
+        element.dataset.compact = String(viewport.height < 500);
       } else {
         element.style.removeProperty('--ag-viewport');
+        delete element.dataset.compact;
       }
     };
     resize();
@@ -168,6 +195,7 @@ export default function Workspace() {
   }
 
   function openPanel(next: Panel) {
+    if (next !== 'account' && next !== 'projects' && next !== 'project' && !isCurrent(projectId, chatId)) return;
     setNotice(null);
     setPanel(next);
   }
@@ -191,7 +219,7 @@ export default function Workspace() {
   }
 
   function toggleFile(name: string) {
-    if (!projectId) return;
+    if (!projectId || !isCurrent(projectId, chatId)) return;
     setPicks((previous) => {
       const current = previous[projectId] ?? [];
       return { ...previous, [projectId]: current.includes(name) ? current.filter((item) => item !== name) : [...current, name] };
@@ -199,7 +227,7 @@ export default function Workspace() {
   }
 
   function addFiles(files: File[]) {
-    if (!projectId) return;
+    if (!projectId || !isCurrent(projectId, chatId)) return;
     void run('upload', async () => {
       const added: string[] = [];
       try {
@@ -221,7 +249,7 @@ export default function Workspace() {
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
-    if (!name) return;
+    if (!name || (panel === 'chat' && !isCurrent(projectId, chatId))) return;
     void run('create', async () => {
       if (panel === 'project') {
         const result = await post<{ id: string }>('projects', { name });
@@ -236,7 +264,7 @@ export default function Workspace() {
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!chatId || !draft.trim() || !ready) return;
+    if (!chatId || !draft.trim() || !ready || !isCurrent(projectId, chatId)) return;
     const signature = JSON.stringify([chatId, draft, selected]);
     if (sendId.current?.signature !== signature) {
       sendId.current = { signature, id: crypto.randomUUID().replaceAll('-', '') };
@@ -252,6 +280,7 @@ export default function Workspace() {
   }
 
   function cancel(turn: string) {
+    if (!isCurrent(projectId, chatId)) return;
     void run('cancel', async () => {
       await post('cancel', { turn });
       await refresh();
@@ -276,7 +305,7 @@ export default function Workspace() {
 
   const panelProps = data && { data, onProject: chooseProject, onChat: chooseChat, onCreate: openPanel };
   const signedOut = fault?.status === 401;
-  const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : '连接 Google 账号';
+  const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : '等待授权';
 
   return (
     <div className="ag-shell" ref={shell}>
@@ -294,7 +323,7 @@ export default function Workspace() {
           {signedOut ? <EmptyConversation title="登录掌心助理" text="使用已有的掌心助理账号进入 Antigravity。" /> :
             fault ? <EmptyConversation title="暂时无法连接" text={fault.message} action="重试" onAction={() => void refresh()} /> :
             <p className="ag-loading" role="status">正在打开工作区…</p>}
-          {signedOut && <Link className="ag-button ag-primary" href="/">前往掌心助理登录</Link>}
+          {signedOut && <Link className="ag-button ag-primary" href="/?returnTo=%2Fantigravity">前往掌心助理登录</Link>}
         </main>
       ) : (
         <div className="ag-layout">
@@ -302,16 +331,16 @@ export default function Workspace() {
           <main id="ag-conversation" className="ag-conversation">
             <div className="ag-context">
               <button type="button" className="ag-icon-button ag-mobile-projects" aria-label="打开项目和对话" onClick={() => openPanel('projects')}><List size={23} /></button>
-              <div className="ag-context-title">
-                <span>{activeProject?.name ?? '工作区'}</span>
-                <h1>{activeChat?.title ?? '对话'}</h1>
+              <div className="ag-context-title" aria-live="polite">
+                <span>{switching ? '正在切换项目或对话…' : activeProject?.name ?? '工作区'}</span>
+                <h1 title={activeChat?.title}>{activeChat?.title ?? '对话'}</h1>
               </div>
               <div className="ag-context-actions">
                 {(data.active || data.queued > 0) && <span className="ag-queue" role="status" title="服务器同时运行一个任务"><Clock size={16} />{data.queued ? `${data.queued} 排队` : '执行中'}</span>}
-                <button type="button" className="ag-icon-button ag-file-button" aria-label="打开文件" disabled={!projectId} onClick={() => showFiles('outbox')}>
+                <button type="button" className="ag-icon-button ag-file-button" aria-label="打开文件" disabled={!projectId || switching} onClick={() => showFiles('outbox')}>
                   <Files size={22} />{data.outbox.length > 0 && <i aria-hidden />}
                 </button>
-                <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId} onClick={() => openPanel('chat')}><Plus size={22} /></button>
+                <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId || switching} onClick={() => openPanel('chat')}><Plus size={22} /></button>
               </div>
             </div>
             <div className="ag-timeline" ref={timeline} onScroll={() => {
@@ -319,24 +348,31 @@ export default function Workspace() {
               if (pane) followTail.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 100;
             }}>
               <div className="ag-timeline-inner">
-                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} onCancel={cancel} />) :
+                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox} onCancel={cancel} />) :
                   !ready ? <EmptyConversation title="连接你的 Antigravity" text="用自己的 Google 账号授权一次，之后可以在手机上直接发任务。" action="连接 Google 账号" onAction={() => openPanel('account')} /> :
                   !projectId ? <EmptyConversation title="新建一个项目" text="在项目里保存对话、附件和生成的文件。" action="新建项目" onAction={() => openPanel('project')} /> :
                   !chatId ? <EmptyConversation title="开始一段对话" text="新建对话，继续处理这个项目里的文件和任务。" action="新建对话" onAction={() => openPanel('chat')} /> :
-                  <EmptyConversation title="今天想处理什么？" text="可以直接描述任务，也可以带上项目里的附件。" onDraft={(value) => { setDraft(value); composer.current?.focus(); }} />}
+                  <EmptyConversation title="今天想处理什么？" text="可以直接描述任务，也可以带上项目里的附件。" onDraft={(value, requiresFiles) => {
+                    if (!isCurrent(projectId, chatId)) return;
+                    setDraft(value);
+                    if (requiresFiles && !selected.length) showFiles('inbox');
+                    else composer.current?.focus();
+                  }} />}
               </div>
             </div>
             <div className="ag-footer">
               <div className="ag-footer-inner">
                 <NoticeLine notice={panel ? null : notice ?? (fault ? { text: fault.message, error: true } : null)} />
-                {!!data.permission && !!currentJob && (
+                {switching && fault && <button type="button" className="ag-button" onClick={() => void refresh()}>重试切换</button>}
+                {!switching && !!data.permission && !!currentJob && (
                   <section className="ag-approval" aria-label="操作审批">
                     <div><ShieldCheck size={20} /><strong>操作审批</strong></div>
-                    <p>{data.permission.title}</p>
+                    <p tabIndex={0} aria-label="审批详情">{data.permission.title}</p>
                     <div className="ag-panel-actions">
                       {data.permission.options.map((option) => (
                         <button type="button" key={option.id} className={`ag-button ${option.kind === 'allow_once' ? 'ag-primary' : ''}`} disabled={Boolean(pending)}
                           onClick={() => void run('approve', async () => {
+                            if (!isCurrent(projectId, chatId)) return;
                             await post('permissions', { turn: currentJob.id, permission: data.permission?.id, option: option.id });
                             await refresh();
                           })}>{option.kind === 'allow_once' ? '仅本次允许' : '拒绝'}</button>
@@ -349,15 +385,15 @@ export default function Workspace() {
                     {selected.map((name) => <button type="button" className="ag-attachment" key={name} onClick={() => toggleFile(name)}
                       aria-label={`移除附件 ${name}`}><Paperclip size={15} /><span>{name}</span><X size={14} /></button>)}
                   </div>}
-                  <textarea ref={composer} aria-label="任务内容" rows={2} maxLength={50000} value={draft} onChange={(event) => setDraft(event.currentTarget.value)}
+                  <textarea ref={composer} aria-label="任务内容" rows={2} maxLength={50000} disabled={switching} value={draft} onChange={(event) => setDraft(event.currentTarget.value)}
                     placeholder={ready ? '给 Antigravity 发任务…' : '连接 Google 账号后发任务'} onKeyDown={(event) => {
                       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) event.currentTarget.form?.requestSubmit();
                     }} />
                   <div className="ag-composer-actions">
-                    <button type="button" className="ag-icon-button" aria-label="添加附件" onClick={() => showFiles('inbox')}><Paperclip size={22} /></button>
+                    <button type="button" className="ag-icon-button" aria-label="添加附件" disabled={switching} onClick={() => showFiles('inbox')}><Paperclip size={22} /></button>
                     <span className="ag-composer-spacer" />
-                    {currentJob && <button type="button" className="ag-button ag-stop" onClick={() => cancel(currentJob.id)} disabled={Boolean(pending)}><Stop size={15} weight="fill" />停止</button>}
-                    <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || !draft.trim() || Boolean(pending)}>
+                    {currentJob && <button type="button" className="ag-button ag-stop" onClick={() => cancel(currentJob.id)} disabled={switching || Boolean(pending)}><Stop size={15} weight="fill" />停止</button>}
+                    <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || switching || !draft.trim() || Boolean(pending)}>
                       <ArrowUp size={18} />{data.active ? '加入队列' : '发送任务'}
                     </button>
                   </div>
@@ -372,8 +408,8 @@ export default function Workspace() {
           panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'project' ? '新建项目' : '新建对话'
         } onClose={() => setPanel(null)}>
           {panel === 'projects' && panelProps && <ProjectPanel {...panelProps} />}
-          {panel === 'files' && projectId && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
-            onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} />}
+          {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
+            onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} />}
           {panel === 'account' && <AccountPanel ready={ready} link={loginLink} busy={pending === 'account'}
             onCheck={() => void run('account', async () => { await post('engine/check', {}); await refresh(); })}
             onGenerate={() => void run('account', async () => {

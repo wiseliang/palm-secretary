@@ -64,7 +64,7 @@ export function ProjectPanel({ data, onProject, onChat, onCreate }: ProjectPanel
         <ul className="ag-thread-list" aria-label="项目对话">
           {data.chats.map((chat) => (
             <li key={chat.id}>
-              <button type="button" className="ag-thread" aria-current={data.chatId === chat.id ? 'true' : undefined}
+              <button type="button" className="ag-thread" aria-current={data.chatId === chat.id ? 'true' : undefined} title={chat.title}
                 onClick={() => onChat(chat.id)}>
                 <ChatCircleDots size={19} aria-hidden />
                 <span>{chat.title}</span>
@@ -84,9 +84,9 @@ function readableSize(size: number) {
   return `${(size / 1024 ** 2).toFixed(1)} MiB`;
 }
 
-export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, onPick, onUpload }: {
+export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, onPick, onUpload, onDone }: {
   projectId: string; files: FileItem[]; tab: 'inbox' | 'outbox'; selected: string[]; uploading: boolean;
-  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[]) => void;
+  onTab: (tab: 'inbox' | 'outbox') => void; onPick: (name: string) => void; onUpload: (files: File[]) => void; onDone: () => void;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   return (
@@ -95,6 +95,20 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
         <button type="button" aria-pressed={tab === 'inbox'} onClick={() => onTab('inbox')}>附件</button>
         <button type="button" aria-pressed={tab === 'outbox'} onClick={() => onTab('outbox')}>成果</button>
       </div>
+      {tab === 'inbox' && (
+        <div className="ag-file-toolbar">
+          <button type="button" className="ag-button" onClick={() => fileInput.current?.click()} disabled={uploading}>
+            <Paperclip size={18} />{uploading ? '正在上传…' : '上传附件'}
+          </button>
+          <small className="ag-muted">单个文件最多 20 MiB</small>
+          <input type="file" hidden multiple ref={fileInput} onChange={(event) => {
+            const input = event.currentTarget;
+            const picked = Array.from(input.files ?? []);
+            input.value = '';
+            if (picked.length) onUpload(picked);
+          }} />
+        </div>
+      )}
       {files.length ? (
         <ul className="ag-files-list">
           {files.map((file) => (
@@ -118,16 +132,8 @@ export function FilesPanel({ projectId, files, tab, selected, uploading, onTab, 
       ) : <p className="ag-panel-empty ag-muted">{tab === 'inbox' ? '还没有附件' : '生成的文件会出现在这里'}</p>}
       {tab === 'inbox' && (
         <div className="ag-panel-footer">
-          <button type="button" className="ag-button" onClick={() => fileInput.current?.click()} disabled={uploading}>
-            <Paperclip size={18} />{uploading ? '正在上传…' : '上传附件'}
-          </button>
-          <small className="ag-muted">单个文件最多 20 MiB</small>
-          <input type="file" hidden multiple ref={fileInput} onChange={(event) => {
-            const input = event.currentTarget;
-            const picked = Array.from(input.files ?? []);
-            input.value = '';
-            if (picked.length) onUpload(picked);
-          }} />
+          <span className="ag-muted" role="status">{selected.length ? `已选 ${selected.length} 个附件` : '请选择本次需要的附件'}</span>
+          <button type="button" className="ag-button ag-primary" onClick={onDone}>完成选择</button>
         </div>
       )}
     </div>
