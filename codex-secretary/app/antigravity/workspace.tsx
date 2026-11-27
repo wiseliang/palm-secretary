@@ -1,8 +1,9 @@
 'use client';
 
 import {
-  ArrowLeft, ArrowUp, Check, Clock, CopySimple, DotsThree, Files,
-  List, Paperclip, Plus, ShieldCheck, SlidersHorizontal, Sparkle, Stop, Warning, X,
+  Archive, ArrowLeft, ArrowRight, ArrowUp, ChatCircleDots, Check, Clock, ClockCounterClockwise,
+  CopySimple, DotsThree, FolderOpen, Gauge, List, MagnifyingGlass, Paperclip, PencilSimple,
+  Plus, ShieldCheck, SlidersHorizontal, Sparkle, Stop, Warning, X,
 } from '@phosphor-icons/react';
 import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
@@ -116,8 +117,9 @@ function EmptyConversation({ title, text, action, onAction, onDraft }: {
       {onDraft && (
         <div className="ag-suggestions">
           {suggestions.map((suggestion) => (
-            <button type="button" className="ag-button" key={suggestion.label}
-              onClick={() => onDraft(suggestion.text, suggestion.requiresFiles)}>{suggestion.label}</button>
+            <button type="button" key={suggestion.label} onClick={() => onDraft(suggestion.text, suggestion.requiresFiles)}>
+              {suggestion.label}<ArrowRight size={15} aria-hidden />
+            </button>
           ))}
         </div>
       )}
@@ -142,6 +144,7 @@ export default function Workspace() {
   const shell = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const timeline = useRef<HTMLDivElement>(null);
+  const panelTrigger = useRef<HTMLElement | null>(null);
   const followTail = useRef(true);
   const sendId = useRef<{ signature: string; id: string } | null>(null);
   const projectId = data?.projectId ?? null;
@@ -186,6 +189,13 @@ export default function Workspace() {
     node?.scrollIntoView({ block: 'start' });
   }, [focusedTurn]);
 
+  useEffect(() => {
+    if (panel) return;
+    const trigger = panelTrigger.current;
+    panelTrigger.current = null;
+    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
+  }, [panel]);
+
   async function run(label: string, operation: () => Promise<void>) {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -202,15 +212,16 @@ export default function Workspace() {
     }
   }
 
-  function openPanel(next: Panel) {
+  function openPanel(next: Panel, trigger?: HTMLElement) {
     if (next !== 'account' && next !== 'usage' && next !== 'projects' && next !== 'project' && !isCurrent(projectId, chatId)) return;
+    if (!panel) panelTrigger.current = trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setNotice(null);
     setPanel(next);
   }
 
-  function showFiles(tab: 'inbox' | 'outbox') {
+  function showFiles(tab: 'inbox' | 'outbox', trigger?: HTMLElement) {
     setFilesTab(tab);
-    openPanel('files');
+    openPanel('files', trigger);
   }
 
   function setDraft(value: string) {
@@ -331,22 +342,27 @@ export default function Workspace() {
     });
   }
 
-  const panelProps = data && { data, onProject: chooseProject, onChat: chooseChat, onCreate: openPanel };
   const signedOut = fault?.status === 401;
+  const showWorkspace = Boolean(data && !signedOut);
+  const navPanel = panel === 'tasks' || panel === 'files' ? panel : null;
   const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : '等待授权';
 
   return (
-    <div className="ag-shell" ref={shell}>
+    <div className="ag-shell" data-workspace={showWorkspace} ref={shell}>
       <a className="ag-skip" href="#ag-conversation">跳到对话</a>
       <header className="ag-header">
-        <Link className="ag-back" href="/" aria-label="返回掌心助理"><ArrowLeft size={18} /><span>掌心助理</span></Link>
-        <span className="ag-header-rule" aria-hidden />
         <div className="ag-brand"><span className="ag-brand-mark"><Sparkle size={19} weight="fill" /></span><strong>Antigravity</strong></div>
-        {data && !signedOut && <button type="button" className="ag-quota-button" onClick={() => openPanel('usage')}>余额</button>}
-        {data && !signedOut && <button type="button" className="ag-account-button" onClick={() => openPanel('account')}>
+        <Link className="ag-back" href="/" aria-label="返回掌心助理"><ArrowLeft size={17} aria-hidden /><span>掌心助理</span></Link>
+        {showWorkspace && <button type="button" className="ag-quota-button" aria-haspopup="dialog" onClick={() => openPanel('usage')}><Gauge size={17} aria-hidden />余额</button>}
+        {showWorkspace && <button type="button" className="ag-account-button" aria-haspopup="dialog" onClick={() => openPanel('account')}>
           <i className="ag-dot" data-ready={ready} aria-hidden />{accountLabel}
         </button>}
       </header>
+      {showWorkspace && <nav className="ag-nav" aria-label="Antigravity 工作区导航">
+        <button type="button" aria-current={navPanel === null ? 'page' : undefined} onClick={() => setPanel(null)}><ChatCircleDots size={18} aria-hidden />对话</button>
+        <button type="button" aria-haspopup="dialog" data-active={navPanel === 'tasks'} disabled={!projectId || switching} onClick={(event) => openPanel('tasks', event.currentTarget)}><ClockCounterClockwise size={18} aria-hidden />任务</button>
+        <button type="button" aria-label="打开文件" aria-haspopup="dialog" data-active={navPanel === 'files'} disabled={!projectId || switching} onClick={(event) => showFiles('outbox', event.currentTarget)}><FolderOpen size={18} aria-hidden />文件</button>
+      </nav>}
       {!data || signedOut ? (
         <main className="ag-gate" id="ag-conversation">
           {signedOut ? <EmptyConversation title="登录掌心助理" text="使用已有的掌心助理账号进入 Antigravity。" /> :
@@ -356,7 +372,7 @@ export default function Workspace() {
         </main>
       ) : (
         <div className="ag-layout">
-          <aside className="ag-sidebar" aria-label="项目和对话">{panelProps && <ProjectPanel {...panelProps} />}</aside>
+          <aside className="ag-sidebar" aria-label="项目和对话"><ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} /></aside>
           <main id="ag-conversation" className="ag-conversation">
             <div className="ag-context">
               <button type="button" className="ag-icon-button ag-mobile-projects" aria-label="打开项目和对话" onClick={() => openPanel('projects')}><List size={23} /></button>
@@ -366,9 +382,6 @@ export default function Workspace() {
               </div>
               <div className="ag-context-actions">
                 {(data.active || data.queued > 0) && <span className="ag-queue" role="status" title="服务器同时运行一个任务"><Clock size={16} />{data.queued ? `${data.queued} 排队` : '执行中'}</span>}
-                <button type="button" className="ag-icon-button ag-file-button" aria-label="打开文件" disabled={!projectId || switching} onClick={() => showFiles('outbox')}>
-                  <Files size={22} />{data.outbox.length > 0 && <i aria-hidden />}
-                </button>
                 <button type="button" className="ag-icon-button" aria-label="项目工具" disabled={!projectId || switching} onClick={() => openPanel('tools')}><DotsThree size={25} weight="bold" /></button>
                 <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId || switching || !!activeProject?.archived} onClick={() => openPanel('chat')}><Plus size={22} /></button>
               </div>
@@ -445,8 +458,8 @@ export default function Workspace() {
       {panel && data && !signedOut && (
         <Dialog key={panel} title={
           panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
-        } onClose={() => setPanel(null)}>
-          {panel === 'projects' && panelProps && <ProjectPanel {...panelProps} />}
+        } wide={panel === 'files' || panel === 'tasks' || panel === 'search' || panel === 'usage'} onClose={() => setPanel(null)}>
+          {panel === 'projects' && <ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} />}
           {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
             onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} onDone={() => setPanel(null)} readOnly={!!activeProject?.archived} onDelete={removeFile} />}
           {panel === 'account' && <AccountPanel ready={ready} link={loginLink} busy={pending === 'account'}
@@ -465,15 +478,15 @@ export default function Workspace() {
           {panel === 'models' && projectId && !activeProject?.archived && <ModelsPanel key={projectId} projectId={projectId} selected={activeProject?.model} onChange={() => void refresh()} />}
           {panel === 'usage' && <UsagePanel />}
           {panel === 'tools' && <div className="ag-tool-list">
-            <button type="button" className="ag-button" onClick={() => openPanel('tasks')}>任务中心</button>
-            <button type="button" className="ag-button" onClick={() => openPanel('search')}>搜索项目</button>
-            <button type="button" className="ag-button" disabled={!ready || !!activeProject?.archived} onClick={() => openPanel('models')}>模型设置</button>
+            <button type="button" className="ag-button" onClick={() => openPanel('tasks')}><ClockCounterClockwise size={18} aria-hidden />任务中心</button>
+            <button type="button" className="ag-button" onClick={() => openPanel('search')}><MagnifyingGlass size={18} aria-hidden />搜索项目</button>
+            <button type="button" className="ag-button" disabled={!ready || !!activeProject?.archived} onClick={() => openPanel('models')}><SlidersHorizontal size={18} aria-hidden />模型设置</button>
             {chatId && <ExportLink href={exportHref(chatId)} />}
-            <button type="button" className="ag-button" onClick={() => openPanel('rename-project')}>重命名项目</button>
-            <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('project', { archived: !activeProject?.archived })}>{activeProject?.archived ? '恢复项目' : '归档项目'}</button>
+            <button type="button" className="ag-button" onClick={() => openPanel('rename-project')}><PencilSimple size={18} aria-hidden />重命名项目</button>
+            <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('project', { archived: !activeProject?.archived })}><Archive size={18} aria-hidden />{activeProject?.archived ? '恢复项目' : '归档项目'}</button>
             {chatId && !activeProject?.archived && <>
-              <button type="button" className="ag-button" onClick={() => openPanel('rename-chat')}>重命名对话</button>
-              <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('chat', { archived: !activeChat?.archived })}>{activeChat?.archived ? '恢复对话' : '归档对话'}</button>
+              <button type="button" className="ag-button" onClick={() => openPanel('rename-chat')}><PencilSimple size={18} aria-hidden />重命名对话</button>
+              <button type="button" className="ag-button" disabled={Boolean(pending)} onClick={() => updateProjectOrChat('chat', { archived: !activeChat?.archived })}><Archive size={18} aria-hidden />{activeChat?.archived ? '恢复对话' : '归档对话'}</button>
             </>}
           </div>}
           {(panel === 'rename-project' || panel === 'rename-chat') && <form className="ag-form" onSubmit={(event) => {

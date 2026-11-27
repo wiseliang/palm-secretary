@@ -7,8 +7,8 @@ import {
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { canPreview, downloadHref, previewHref, type FileItem, type Snapshot } from './api';
 
-export function Dialog({ title, onClose, children }: {
-  title: string; onClose: () => void; children: ReactNode;
+export function Dialog({ title, wide, onClose, children }: {
+  title: string; wide?: boolean; onClose: () => void; children: ReactNode;
 }) {
   const heading = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -18,7 +18,7 @@ export function Dialog({ title, onClose, children }: {
     return () => element?.close();
   }, []);
   return (
-    <dialog className="ag-dialog" ref={dialog} aria-labelledby={heading}
+    <dialog className="ag-dialog" data-wide={wide} ref={dialog} aria-labelledby={heading}
       onCancel={(event) => { event.preventDefault(); onClose(); }}
       onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div className="ag-dialog-inner">
