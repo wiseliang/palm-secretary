@@ -1,0 +1,398 @@
+'use client';
+
+import {
+  ArrowLeft, ArrowUp, Check, Clock, CopySimple, Files,
+  List, Paperclip, Plus, ShieldCheck, Sparkle, Stop, Warning, X,
+} from '@phosphor-icons/react';
+import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
+import Link from 'next/link';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { post, upload, type Turn, type TurnStatus, type WorkspaceError } from './api';
+import { AccountPanel, Dialog, FilesPanel, ProjectPanel, type LoginLink } from './panels';
+import { useWorkspace } from './use-workspace';
+
+const statusText: Record<TurnStatus, string> = {
+  queued: '排队中', running: '执行中', waiting: '等待审批', cancelling: '正在停止',
+  completed: '已完成', failed: '执行失败', cancelled: '已停止', interrupted: '已中断', stopped: '已结束',
+};
+const suggestions = [
+  { label: '整理资料', text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
+  { label: '写一份待办', text: '请写一份三条以内的今日待办示例，保存为「今日待办.txt」并放入 outbox。' },
+] as const;
+
+type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat';
+type Notice = { text: string; error?: boolean };
+const emptyNames: string[] = [];
+
+function NoticeLine({ notice }: { notice: Notice | null }) {
+  return notice && (
+    <div className="ag-notice" data-error={Boolean(notice.error)} role={notice.error ? 'alert' : 'status'}>
+      {notice.error ? <Warning size={17} /> : <Check size={17} />}{notice.text}
+    </div>
+  );
+}
+
+const Reply = memo(function Reply({ text }: { text: string }) {
+  return (
+    <div className="ag-markdown">
+      <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
+        a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+        // Generated files are served by the authenticated file center.
+        img: ({ alt }) => alt ? <span>{alt}</span> : null,
+      }}>{text}</Markdown>
+    </div>
+  );
+});
+
+const TurnView = memo(function TurnView({ turn, onCancel }: { turn: Turn; onCancel: (id: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <article className="ag-turn" aria-label="一轮对话">
+      <div className="ag-user-message"><p>{turn.prompt}</p></div>
+      {(turn.reply || turn.status !== 'completed') && (
+        <div className="ag-answer">
+          <div className="ag-answer-mark" aria-hidden><Sparkle size={18} weight="fill" /></div>
+          <div className="ag-answer-body">
+            <div className="ag-answer-label"><strong>Antigravity</strong>
+              {turn.status !== 'completed' && <span data-status={turn.status}>{statusText[turn.status]}</span>}
+            </div>
+            {turn.reply && <Reply text={turn.reply} />}
+            {turn.details && turn.status !== 'completed' && <p className="ag-turn-detail">{turn.details}</p>}
+            {turn.status === 'queued' && <button type="button" className="ag-link-button" onClick={() => onCancel(turn.id)}>取消排队</button>}
+            {turn.reply && (
+              <button type="button" className="ag-icon-button ag-copy" aria-label={copied ? '已复制' : '复制回复'}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(turn.reply);
+                    setCopied(true);
+                  } catch {
+                    setCopied(false);
+                  }
+                }}>{copied ? <Check size={17} /> : <CopySimple size={17} />}</button>
+            )}
+          </div>
+        </div>
+      )}
+    </article>
+  );
+});
+
+function EmptyConversation({ title, text, action, onAction, onDraft }: {
+  title: string; text: string; action?: string; onAction?: () => void; onDraft?: (value: string) => void;
+}) {
+  return (
+    <div className="ag-empty">
+      <div className="ag-empty-mark" aria-hidden><Sparkle size={29} weight="fill" /></div>
+      <h2>{title}</h2>
+      <p>{text}</p>
+      {action && <button type="button" className="ag-button ag-primary" onClick={onAction}>{action}</button>}
+      {onDraft && (
+        <div className="ag-suggestions">
+          {suggestions.map((suggestion) => (
+            <button type="button" className="ag-button" key={suggestion.label}
+              onClick={() => onDraft(suggestion.text)}>{suggestion.label}</button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function messageFor(error: unknown) {
+  return error instanceof Error ? error.message : '操作未完成，请重试。';
+}
+
+export default function Workspace() {
+  const { data, fault, refresh } = useWorkspace();
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const [filesTab, setFilesTab] = useState<'inbox' | 'outbox'>('inbox');
+  const [picks, setPicks] = useState<Record<string, string[]>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [loginLink, setLoginLink] = useState<LoginLink | null>(null);
+  const shell = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const timeline = useRef<HTMLDivElement>(null);
+  const followTail = useRef(true);
+  const sendId = useRef<{ signature: string; id: string } | null>(null);
+  const projectId = data?.projectId ?? null;
+  const chatId = data?.chatId ?? null;
+  const selected = projectId ? picks[projectId] ?? emptyNames : emptyNames;
+  const activeProject = data?.projects.find((item) => item.id === projectId);
+  const activeChat = data?.chats.find((item) => item.id === chatId);
+  const ready = data?.engine === 'ready';
+  const draft = chatId ? drafts[chatId] ?? '' : '';
+  const currentJob = data?.active?.chat === chatId ? data?.active : null;
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const element = shell.current;
+    if (!viewport || !element) return;
+    const resize = () => {
+      if (window.matchMedia('(max-width: 759px)').matches && viewport.scale === 1) {
+        element.style.setProperty('--ag-viewport', `${viewport.height}px`);
+      } else {
+        element.style.removeProperty('--ag-viewport');
+      }
+    };
+    resize();
+    viewport.addEventListener('resize', resize);
+    return () => viewport.removeEventListener('resize', resize);
+  }, []);
+
+  useEffect(() => {
+    followTail.current = true;
+  }, [chatId]);
+  useEffect(() => {
+    const pane = timeline.current;
+    if (pane && followTail.current) pane.scrollTop = pane.scrollHeight;
+  }, [data?.turns, chatId, data?.permission]);
+
+  async function run(label: string, operation: () => Promise<void>) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(label);
+    setNotice(null);
+    try {
+      await operation();
+    } catch (error) {
+      if ((error as WorkspaceError)?.status === 401) await refresh();
+      setNotice({ text: messageFor(error), error: true });
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
+  }
+
+  function openPanel(next: Panel) {
+    setNotice(null);
+    setPanel(next);
+  }
+
+  function showFiles(tab: 'inbox' | 'outbox') {
+    setFilesTab(tab);
+    openPanel('files');
+  }
+
+  function setDraft(value: string) {
+    if (chatId) setDrafts((previous) => ({ ...previous, [chatId]: value }));
+  }
+
+  function chooseProject(id: string) {
+    void refresh({ projectId: id, chatId: null });
+  }
+
+  function chooseChat(id: string) {
+    setPanel(null);
+    void refresh({ projectId, chatId: id });
+  }
+
+  function toggleFile(name: string) {
+    if (!projectId) return;
+    setPicks((previous) => {
+      const current = previous[projectId] ?? [];
+      return { ...previous, [projectId]: current.includes(name) ? current.filter((item) => item !== name) : [...current, name] };
+    });
+  }
+
+  function addFiles(files: File[]) {
+    if (!projectId) return;
+    void run('upload', async () => {
+      const added: string[] = [];
+      try {
+        for (const file of files) {
+          if (file.size > 20 * 1024 ** 2) throw new Error(file.name + ' 超过 20 MiB。');
+          await upload(projectId, file);
+          added.push(file.name);
+        }
+        setNotice({ text: added.length === 1 ? '附件已上传。' : `已上传 ${added.length} 个附件。` });
+      } finally {
+        if (added.length) setPicks((previous) => ({
+          ...previous, [projectId]: Array.from(new Set([...(previous[projectId] ?? []), ...added])),
+        }));
+        await refresh();
+      }
+    });
+  }
+
+  function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get('name') ?? '').trim();
+    if (!name) return;
+    void run('create', async () => {
+      if (panel === 'project') {
+        const result = await post<{ id: string }>('projects', { name });
+        await refresh({ projectId: result.id, chatId: null });
+      } else if (projectId) {
+        const result = await post<{ id: string }>('chats', { project: projectId, title: name });
+        await refresh({ projectId, chatId: result.id });
+      }
+      setPanel(null);
+    });
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!chatId || !draft.trim() || !ready) return;
+    const signature = JSON.stringify([chatId, draft, selected]);
+    if (sendId.current?.signature !== signature) {
+      sendId.current = { signature, id: crypto.randomUUID().replaceAll('-', '') };
+    }
+    const requestId = sendId.current.id;
+    void run('send', async () => {
+      await post('turns', { chat: chatId, text: draft, attachments: selected, requestId });
+      sendId.current = null;
+      setDrafts((previous) => ({ ...previous, [chatId]: previous[chatId] === draft ? '' : previous[chatId] }));
+      followTail.current = true;
+      await refresh();
+    });
+  }
+
+  function cancel(turn: string) {
+    void run('cancel', async () => {
+      await post('cancel', { turn });
+      await refresh();
+    });
+  }
+
+  function authorize(value: string) {
+    if (!loginLink) return;
+    void run('account', async () => {
+      const code = /^https?:\/\//.test(value) ? new URL(value).searchParams.get('code') : value;
+      if (!code) throw new Error('请粘贴 Google 显示的授权码。');
+      try {
+        await post('engine/authorize', { token: loginLink.token, code });
+        setPanel(null);
+        setNotice({ text: 'Google 账号已连接。' });
+      } finally {
+        setLoginLink(null);
+        await refresh();
+      }
+    });
+  }
+
+  const panelProps = data && { data, onProject: chooseProject, onChat: chooseChat, onCreate: openPanel };
+  const signedOut = fault?.status === 401;
+  const accountLabel = ready ? '账号已连接' : data?.engine === 'authorizing' ? '授权中' : '连接 Google 账号';
+
+  return (
+    <div className="ag-shell" ref={shell}>
+      <a className="ag-skip" href="#ag-conversation">跳到对话</a>
+      <header className="ag-header">
+        <Link className="ag-back" href="/" aria-label="返回掌心助理"><ArrowLeft size={18} /><span>掌心助理</span></Link>
+        <span className="ag-header-rule" aria-hidden />
+        <div className="ag-brand"><span className="ag-brand-mark"><Sparkle size={19} weight="fill" /></span><strong>Antigravity</strong></div>
+        {data && !signedOut && <button type="button" className="ag-account-button" onClick={() => openPanel('account')}>
+          <i className="ag-dot" data-ready={ready} aria-hidden />{accountLabel}
+        </button>}
+      </header>
+      {!data || signedOut ? (
+        <main className="ag-gate" id="ag-conversation">
+          {signedOut ? <EmptyConversation title="登录掌心助理" text="使用已有的掌心助理账号进入 Antigravity。" /> :
+            fault ? <EmptyConversation title="暂时无法连接" text={fault.message} action="重试" onAction={() => void refresh()} /> :
+            <p className="ag-loading" role="status">正在打开工作区…</p>}
+          {signedOut && <Link className="ag-button ag-primary" href="/">前往掌心助理登录</Link>}
+        </main>
+      ) : (
+        <div className="ag-layout">
+          <aside className="ag-sidebar" aria-label="项目和对话">{panelProps && <ProjectPanel {...panelProps} />}</aside>
+          <main id="ag-conversation" className="ag-conversation">
+            <div className="ag-context">
+              <button type="button" className="ag-icon-button ag-mobile-projects" aria-label="打开项目和对话" onClick={() => openPanel('projects')}><List size={23} /></button>
+              <div className="ag-context-title">
+                <span>{activeProject?.name ?? '工作区'}</span>
+                <h1>{activeChat?.title ?? '对话'}</h1>
+              </div>
+              <div className="ag-context-actions">
+                {(data.active || data.queued > 0) && <span className="ag-queue" role="status" title="服务器同时运行一个任务"><Clock size={16} />{data.queued ? `${data.queued} 排队` : '执行中'}</span>}
+                <button type="button" className="ag-icon-button ag-file-button" aria-label="打开文件" disabled={!projectId} onClick={() => showFiles('outbox')}>
+                  <Files size={22} />{data.outbox.length > 0 && <i aria-hidden />}
+                </button>
+                <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId} onClick={() => openPanel('chat')}><Plus size={22} /></button>
+              </div>
+            </div>
+            <div className="ag-timeline" ref={timeline} onScroll={() => {
+              const pane = timeline.current;
+              if (pane) followTail.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 100;
+            }}>
+              <div className="ag-timeline-inner">
+                {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} onCancel={cancel} />) :
+                  !ready ? <EmptyConversation title="连接你的 Antigravity" text="用自己的 Google 账号授权一次，之后可以在手机上直接发任务。" action="连接 Google 账号" onAction={() => openPanel('account')} /> :
+                  !projectId ? <EmptyConversation title="新建一个项目" text="在项目里保存对话、附件和生成的文件。" action="新建项目" onAction={() => openPanel('project')} /> :
+                  !chatId ? <EmptyConversation title="开始一段对话" text="新建对话，继续处理这个项目里的文件和任务。" action="新建对话" onAction={() => openPanel('chat')} /> :
+                  <EmptyConversation title="今天想处理什么？" text="可以直接描述任务，也可以带上项目里的附件。" onDraft={(value) => { setDraft(value); composer.current?.focus(); }} />}
+              </div>
+            </div>
+            <div className="ag-footer">
+              <div className="ag-footer-inner">
+                <NoticeLine notice={panel ? null : notice ?? (fault ? { text: fault.message, error: true } : null)} />
+                {!!data.permission && !!currentJob && (
+                  <section className="ag-approval" aria-label="操作审批">
+                    <div><ShieldCheck size={20} /><strong>操作审批</strong></div>
+                    <p>{data.permission.title}</p>
+                    <div className="ag-panel-actions">
+                      {data.permission.options.map((option) => (
+                        <button type="button" key={option.id} className={`ag-button ${option.kind === 'allow_once' ? 'ag-primary' : ''}`} disabled={Boolean(pending)}
+                          onClick={() => void run('approve', async () => {
+                            await post('permissions', { turn: currentJob.id, permission: data.permission?.id, option: option.id });
+                            await refresh();
+                          })}>{option.kind === 'allow_once' ? '仅本次允许' : '拒绝'}</button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {chatId && <form className="ag-composer" onSubmit={submit}>
+                  {!!selected.length && <div className="ag-attachments" aria-label="已选附件">
+                    {selected.map((name) => <button type="button" className="ag-attachment" key={name} onClick={() => toggleFile(name)}
+                      aria-label={`移除附件 ${name}`}><Paperclip size={15} /><span>{name}</span><X size={14} /></button>)}
+                  </div>}
+                  <textarea ref={composer} aria-label="任务内容" rows={2} maxLength={50000} value={draft} onChange={(event) => setDraft(event.currentTarget.value)}
+                    placeholder={ready ? '给 Antigravity 发任务…' : '连接 Google 账号后发任务'} onKeyDown={(event) => {
+                      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) event.currentTarget.form?.requestSubmit();
+                    }} />
+                  <div className="ag-composer-actions">
+                    <button type="button" className="ag-icon-button" aria-label="添加附件" onClick={() => showFiles('inbox')}><Paperclip size={22} /></button>
+                    <span className="ag-composer-spacer" />
+                    {currentJob && <button type="button" className="ag-button ag-stop" onClick={() => cancel(currentJob.id)} disabled={Boolean(pending)}><Stop size={15} weight="fill" />停止</button>}
+                    <button type="submit" className="ag-button ag-primary ag-send" disabled={!ready || !draft.trim() || Boolean(pending)}>
+                      <ArrowUp size={18} />{data.active ? '加入队列' : '发送任务'}
+                    </button>
+                  </div>
+                </form>}
+              </div>
+            </div>
+          </main>
+        </div>
+      )}
+      {panel && data && !signedOut && (
+        <Dialog key={panel} title={
+          panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'project' ? '新建项目' : '新建对话'
+        } onClose={() => setPanel(null)}>
+          {panel === 'projects' && panelProps && <ProjectPanel {...panelProps} />}
+          {panel === 'files' && projectId && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected} uploading={pending === 'upload'}
+            onTab={setFilesTab} onPick={toggleFile} onUpload={addFiles} />}
+          {panel === 'account' && <AccountPanel ready={ready} link={loginLink} busy={pending === 'account'}
+            onCheck={() => void run('account', async () => { await post('engine/check', {}); await refresh(); })}
+            onGenerate={() => void run('account', async () => {
+              const result = await post<LoginLink | { already: true }>('engine/login', {});
+              if ('url' in result && new URL(result.url).origin === 'https://accounts.google.com') setLoginLink(result);
+              await refresh();
+            })}
+            onAuthorize={authorize} onCopy={(text) => void run('copy', async () => {
+              await navigator.clipboard.writeText(text);
+              setNotice({ text: '授权链接已复制。' });
+            })} />}
+          {(panel === 'project' || panel === 'chat') && <form className="ag-form" onSubmit={create}>
+            <label htmlFor="ag-create-name">{panel === 'project' ? '项目名称' : '对话名称'}</label>
+            <input className="ag-input" type="text" id="ag-create-name" name="name" maxLength={panel === 'project' ? 50 : 80} required />
+            <button className="ag-button ag-primary" disabled={pending === 'create'}>{pending === 'create' ? '正在创建…' : '创建'}</button>
+          </form>}
+          <NoticeLine notice={notice} />
+        </Dialog>
+      )}
+    </div>
+  );
+}

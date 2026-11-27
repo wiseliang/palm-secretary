@@ -460,3 +460,20 @@
   .model-bar .quiz-assistant-settings small { font-size: 10px; }
   .model-bar .quiz-assistant-settings b { font-size: 12px; }
 }
+
+.palm-antigravity-link { text-decoration: none; }
+@media (max-width: 759px) {
+  .mobile-tabs { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .mobile-tabs .palm-antigravity-link {
+    min-height: 40px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    border-radius: var(--radius-control);
+    color: var(--muted);
+    font-size: 10px;
+    font-weight: 700;
+  }
+}

@@ -34,6 +34,7 @@ import {
   Plus,
   SignOut,
   SlidersHorizontal,
+  Sparkle,
   Star,
   Stop,
   Ticket,
@@ -51,6 +52,7 @@ import {
 import { RunCoordinator, SyncCoordinator } from "./chat-coordinator";
 import { mergeSnapshot, applyAgentText } from "./message-sync";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { splitKnowledgeReference, withKnowledgeReference, replaceReferenceQuestion, type KnowledgeReference } from './knowledge-reference';
 import KnowledgeReferenceCard from './knowledge-reference-card';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
@@ -4177,6 +4179,7 @@ export default function Home() {
             <span>文件</span>
           </button>
           <button className={`rail-button ${view === "knowledge" ? "active" : ""}`} aria-label="知识库" onClick={() => setView("knowledge")}><BookOpen size={21} weight={view === "knowledge" ? "fill" : "regular"} /><span>知识库</span></button>
+          <Link className="rail-button palm-antigravity-link" prefetch={false} href="/antigravity" aria-label="打开 Antigravity"><Sparkle size={21} /><span>Antigravity</span></Link>
         </nav>
         <button
           className="rail-avatar"
@@ -4473,6 +4476,7 @@ export default function Home() {
             <span>文件</span>
           </button>
           <button className={view === "knowledge" ? "active" : ""} onClick={() => setView("knowledge")}><BookOpen size={18} weight={view === "knowledge" ? "fill" : "regular"} /><span>知识库</span></button>
+          <Link className="palm-antigravity-link" prefetch={false} href="/antigravity" aria-label="打开 Antigravity"><Sparkle size={18} /><span>Antigravity</span></Link>
         </nav>
         {view === "knowledge" && <Knowledge onReference={stageKnowledgeReference} referenceTarget={`${activeProject?.name || '当前项目'}的${threadId ? '当前对话' : '新对话'}`} replacingReference={Boolean(referenceDraft.reference)} />}
         {projectDialog && (
