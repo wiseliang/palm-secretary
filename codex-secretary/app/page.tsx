@@ -1524,7 +1524,12 @@ export default function Home() {
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation>();
   const [fileSearch, setFileSearch] = useState("");
-  const [fileKind, setFileKind] = useState<"all" | "inbox" | "outbox">("all");
+  const [fileKind, setFileKind] = useState<"all" | "inbox" | "outbox">("outbox");
+  const openFiles = useCallback((search = "") => {
+    setFileSearch(search);
+    setFileKind(search ? "all" : "outbox");
+    setView("files");
+  }, [setView]);
   const [draft, setDraft] = useState("");
   const referenceDraft = useMemo(() => splitKnowledgeReference(draft), [draft]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -1560,7 +1565,7 @@ export default function Home() {
   const [cleanupDialogOpen, setCleanupDialogOpen] = useState(false);
   const [cleanupBusy, setCleanupBusy] = useState(false);
   useLayoutEffect(() => {
-    if (view !== 'history') return;
+    if (view !== 'history' && view !== 'files') return;
     document.querySelector('.panel-stage')?.scrollTo({ top: 0, behavior: 'instant' });
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [view]);
@@ -2319,8 +2324,7 @@ export default function Home() {
     if (!pendingNavigation || pendingNavigation.projectId !== projectId) return;
     if (pendingNavigation.view === "files") {
       const timer = window.setTimeout(() => {
-        setFileSearch(pendingNavigation.fileSearch ?? "");
-        setView("files");
+        openFiles(pendingNavigation.fileSearch);
         setPendingNavigation(undefined);
       }, 0);
       return () => window.clearTimeout(timer);
@@ -2353,7 +2357,7 @@ export default function Home() {
       setPendingNavigation(undefined);
     }).catch(() => { if (!controller.signal.aborted) setNotice("无法打开目标任务"); });
     return () => controller.abort();
-  }, [pendingNavigation, projectId, updateRun, setView]);
+  }, [pendingNavigation, projectId, openFiles, updateRun, setView]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -3538,8 +3542,7 @@ export default function Home() {
   async function openSearchResult(result: SearchResult) {
     if (result.kind === "file") {
       if (result.projectId === projectId) {
-        setFileSearch(result.title);
-        setView("files");
+        openFiles(result.title);
       } else {
         setPendingNavigation({
           projectId: result.projectId,
@@ -4283,7 +4286,7 @@ export default function Home() {
           <button
             className={`rail-button ${view === "files" ? "active" : ""}`}
             aria-label="文件中心"
-            onClick={() => setView("files")}
+            onClick={() => openFiles()}
           >
             <FolderOpen
               size={21}
@@ -4589,7 +4592,7 @@ export default function Home() {
           </button>
           <button
             className={view === "files" ? "active" : ""} aria-current={view === "files" ? "page" : undefined}
-            onClick={() => setView("files")}
+            onClick={() => openFiles()}
           >
             <FolderOpen
               size={18}
@@ -5462,18 +5465,21 @@ export default function Home() {
               <div className="file-filters">
                 <button
                   className={fileKind === "all" ? "active" : ""}
+                  aria-pressed={fileKind === "all"}
                   onClick={() => setFileKind("all")}
                 >
                   全部
                 </button>
                 <button
                   className={fileKind === "inbox" ? "active" : ""}
+                  aria-pressed={fileKind === "inbox"}
                   onClick={() => setFileKind("inbox")}
                 >
                   上传
                 </button>
                 <button
                   className={fileKind === "outbox" ? "active" : ""}
+                  aria-pressed={fileKind === "outbox"}
                   onClick={() => setFileKind("outbox")}
                 >
                   成果
