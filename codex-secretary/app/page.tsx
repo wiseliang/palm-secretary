@@ -61,6 +61,7 @@ import { AttentionList, setTaskLocation, TaskScopeTabs } from './attention';
 import { TaskResultsCard } from './task-results';
 import { loginReturn } from './login-return';
 import WorkbookSettings from './workbook-settings';
+import { useMobileViewport } from './mobile-viewport';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1478,6 +1479,7 @@ export default function Home() {
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState("");
   const [view, setCurrentView] = useState<View>("chat");
+  useMobileViewport(authenticated && view === 'chat');
   const setView = useCallback((next: View) => {
     const url = new URL(window.location.href);
     if (next === "knowledge") url.searchParams.set("knowledge", url.searchParams.get("knowledge") || "");

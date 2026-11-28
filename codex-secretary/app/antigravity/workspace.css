@@ -10,7 +10,7 @@
   --ag-content: 800px;
   color: var(--ink);
   background: var(--paper);
-  height: var(--ag-viewport, 100dvh);
+  height: var(--mobile-visible-height, 100dvh);
   display: grid;
   grid-template: 'header' auto 'main' minmax(0, 1fr) / minmax(0, 1fr);
   font-size: 14px;
@@ -149,7 +149,7 @@
 .ag-markdown table { display: block; overflow-x: auto; }
 .ag-markdown :is(td,th) { border: 1px solid var(--ag-border); padding: 5px 8px; text-align: start; }
 .ag-footer { padding: 8px var(--ag-gutter) max(15px, env(safe-area-inset-bottom)); }
-.ag-footer-inner { max-width: var(--ag-content); margin: 0 auto; display: grid; gap: 7px; }
+.ag-footer-inner { max-width: var(--ag-content); margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
 .ag-composer { border: 1px solid var(--ag-border); border-radius: 18px; background: var(--ag-sheet); padding: 7px 8px 8px; box-shadow: var(--shadow-soft); }
 .ag-composer:focus-within { border-color: color-mix(in srgb, var(--ag-accent) 65%, var(--ag-border)); }
 .ag-composer textarea { padding: 7px 8px; display: block; width: 100%; min-height: 51px; max-height: 24dvh; resize: vertical; outline: none; color: var(--ink); }
@@ -220,6 +220,7 @@
   .ag-nav button { flex: none; flex-direction: column; gap: 3px; min-height: 54px; font-size: 12px; }
 }
 @media (max-width: 759px) {
+  .ag-shell[data-viewport-inset] { position: fixed; inset: var(--mobile-visible-top) 0 auto; }
   .ag-shell { --ag-gutter: 14px; }
   .ag-layout { grid-template-columns: minmax(0, 1fr); }
   .ag-sidebar { display: none; }
@@ -264,7 +265,7 @@
 .ag-shell[data-compact="true"] .ag-context { min-height: 50px; padding-block: 2px; }
 .ag-shell[data-compact="true"] .ag-conversation { grid-template-rows: auto minmax(72px, 1fr) auto; }
 .ag-shell[data-compact="true"] .ag-footer {
-  max-height: max(80px, calc(var(--ag-viewport, 100dvh) - 170px - env(safe-area-inset-top)));
+  max-height: max(80px, calc(var(--mobile-visible-height, 100dvh) - 170px - env(safe-area-inset-top)));
   overflow-y: auto;
   overscroll-behavior-y: contain;
   padding-block: 4px max(6px, env(safe-area-inset-bottom));
@@ -283,6 +284,7 @@
 }
 .ag-shell[data-compact="true"] .ag-approval .ag-panel-actions { grid-column: 2; grid-row: 1; gap: 5px; }
 .ag-shell[data-compact="true"] .ag-composer { padding: 3px 7px; }
+.ag-shell[data-compact="true"] .ag-composer:focus-within { position: sticky; bottom: 0; z-index: 1; }
 .ag-shell[data-compact="true"] .ag-composer textarea { height: 36px; min-height: 36px; padding-block: 4px; }
 
 @media (prefers-reduced-motion: reduce) {

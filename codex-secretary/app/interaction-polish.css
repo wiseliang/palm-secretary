@@ -245,6 +245,27 @@
   .maintenance-mode-banner { margin-inline: 0; }
   .reset-credit-dialog { top: auto; bottom: 0; left: 0; width: 100%; max-height: min(82dvh, 620px); transform: none; border-radius: 22px 22px 0 0; padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
 }
+
+@media (max-width: 759px) {
+  .composer-wrap {
+    bottom: var(--mobile-bottom-inset, 0px);
+  }
+  html[data-viewport-inset] .composer-wrap {
+    max-height: min(calc(var(--mobile-visible-height, 100dvh) * .62), 430px);
+  }
+  html:is([data-viewport-inset], [data-compact="true"]) .composer:focus-within {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+  }
+  .message-stage {
+    padding-bottom: calc(var(--composer-height, 170px) + var(--mobile-bottom-inset, 0px) + 28px);
+  }
+  .task-notice-stack:not(.without-composer) {
+    bottom: calc(var(--composer-height, 96px) + var(--mobile-bottom-inset, 0px) + 18px);
+  }
+  html:is([data-viewport-inset], [data-compact="true"]) .thread-export-floating { display: none; }
+}
 .share-thread-picker { display: grid; gap: 6px; max-height: min(310px, 38dvh); margin: 0; padding: 0 3px 3px 0; overflow-y: auto; border: 0; }
 .share-thread-picker legend { margin-bottom: 8px; color: var(--ink); font-size: 12px; font-weight: 700; }
 .share-thread-picker > label { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 9px; min-height: 52px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); cursor: pointer; }

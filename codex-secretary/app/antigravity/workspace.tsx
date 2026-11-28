@@ -17,6 +17,7 @@ import { HandoffPanel, type HandoffRecord, type HandoffTab, type ReviewSource } 
 import { AttentionList, setTaskLocation, TaskScopeTabs } from '../attention';
 import { antigravityLoginHref } from '../login-return';
 import { composerKey, emptyDraft, useComposerDrafts } from './composer-drafts';
+import { useMobileViewport } from '../mobile-viewport';
 
 const suggestions = [
   { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
@@ -205,23 +206,7 @@ export default function Workspace() {
   const draft = currentDraft.text;
   const currentJob = data?.active?.chat === chatId ? data?.active : null;
 
-  useEffect(() => {
-    const viewport = window.visualViewport;
-    const element = shell.current;
-    if (!viewport || !element) return;
-    const resize = () => {
-      if (window.matchMedia('(max-width: 759px)').matches && viewport.scale === 1) {
-        element.style.setProperty('--ag-viewport', `${viewport.height}px`);
-        element.dataset.compact = String(viewport.height < 500);
-      } else {
-        element.style.removeProperty('--ag-viewport');
-        delete element.dataset.compact;
-      }
-    };
-    resize();
-    viewport.addEventListener('resize', resize);
-    return () => viewport.removeEventListener('resize', resize);
-  }, []);
+  useMobileViewport(true, shell);
 
   useEffect(() => {
     followTail.current = true;
