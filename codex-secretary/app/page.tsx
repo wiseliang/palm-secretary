@@ -58,6 +58,7 @@ import { splitKnowledgeReference, withKnowledgeReference, replaceReferenceQuesti
 import KnowledgeReferenceCard from './knowledge-reference-card';
 import { HandoffDialog, type HandoffRecord, type HandoffTab, type ReviewSource } from './handoff';
 import { AttentionList, setTaskLocation, TaskScopeTabs } from './attention';
+import { TaskResultsCard } from './task-results';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1391,6 +1392,13 @@ function DevelopmentResultCard({
       </footer>
     </section>
   );
+}
+
+function recordedVerification(result?: DevelopmentResult) {
+  const commands = result?.verification.commands;
+  if (!commands?.length) return undefined;
+  const passed = commands.filter((command) => command.status === 'passed').length;
+  return { passed, failed: commands.length - passed };
 }
 
 function messagesFromThread(value: unknown): ChatMessage[] {
@@ -4214,7 +4222,7 @@ export default function Home() {
 
   return (
     <main className="app-shell">
-      {handoffTab && <HandoffDialog engine="palm" project={projectReadOnly ? null : projectId} initial={handoffTab}
+      {handoffTab && <HandoffDialog engine="palm" project={projectId} readOnly={projectReadOnly} initial={handoffTab}
         initialRecord={handoffRecord} reviewTask={handoffTask} onClose={closeHandoff} onUse={openHandoff} />}
       {view === "chat" && threadId && (
         <a
@@ -5259,20 +5267,22 @@ export default function Home() {
                         </span>
                         <b>{task.submissionPending ? "待核对" : taskStatusLabel(task.status)}</b>
                       </button>
-                      {task.status === 'completed' && !task.submissionPending && <div className="task-cross-review">
-                        <button type="button" disabled={projectReadOnly} onClick={() => {
-                          setHandoffTask({ id: task.taskId, title: task.title }); setHandoffTab('send');
-                        }}>请 Antigravity 复核</button>
-                        <button type="button" onClick={() => {
-                          setHandoffTask({ id: task.taskId, title: task.title }); setHandoffTab('history');
-                        }}>复核记录</button>
-                      </div>}
-                      {(task.submissionPending || (task.outputPaths?.length ?? 0) > 0 ||
+                      {task.status === 'completed' && !task.submissionPending && <TaskResultsCard
+                        files={(task.outputPaths ?? []).map((path) => ({
+                          path, name: path.replace(/^outbox\//, ''), download: fileUrl(task.projectId, path, 'download'),
+                          preview: canPreview(path) ? fileUrl(task.projectId, path) : undefined,
+                        }))}
+                        verification={recordedVerification(task.developmentResult)} reviewLabel="请 Antigravity 复核"
+                        readOnly={projectReadOnly} onReview={(tab) => {
+                          setHandoffTask({ id: task.taskId, title: task.title, outputs: task.outputPaths });
+                          setHandoffTab(tab);
+                        }} />}
+                      {(task.submissionPending || task.status !== 'completed' && (task.outputPaths?.length ?? 0) > 0 ||
                         ["failed", "interrupted"].includes(task.status)) && (
                         <div className="task-actions">
                           {task.submissionPending && <button disabled={reconciling} onClick={() => void reconcileTasks(task)}>{reconciling ? "正在核对…" : "重新核对执行历史"}</button>}
                           {task.submissionPending && <button disabled={reconciling} onClick={() => void resolveSubmission(task)}>已核对，解除阻塞</button>}
-                          {task.outputPaths?.map((outputPath) => {
+                          {(task.status !== 'completed' || task.submissionPending) && task.outputPaths?.map((outputPath) => {
                             const query = new URLSearchParams({
                               projectId,
                               path: outputPath,

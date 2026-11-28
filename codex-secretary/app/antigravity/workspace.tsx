@@ -274,6 +274,13 @@ export default function Workspace() {
     setTaskLocation();
   }
 
+  function closeDialog() {
+    if (panel === 'handoffs' && handoffTask) {
+      setHandoffTask(undefined);
+      setPanel('tasks');
+    } else closePanel();
+  }
+
   function changeTaskScope(next: 'project' | 'attention') {
     setFocusedTask(undefined);
     setTaskScope(next);
@@ -564,7 +571,7 @@ export default function Workspace() {
       {panel && data && !signedOut && (
         <Dialog key={panel} title={
           panel === 'files' ? '项目文件' : panel === 'projects' ? '项目和对话' : panel === 'account' ? 'Google 账号' : panel === 'usage' ? '余额与配额' : panel === 'tasks' ? '任务中心' : panel === 'search' ? '搜索项目' : panel === 'models' ? '模型设置' : panel === 'tools' ? '项目工具' : panel === 'handoffs' ? (handoffTask ? '任务复核' : '项目接替') : panel === 'rename-project' ? '重命名项目' : panel === 'rename-chat' ? '重命名对话' : panel === 'project' ? '新建项目' : '新建对话'
-        } wide={panel === 'files' || panel === 'tasks' || panel === 'search' || panel === 'usage' || panel === 'handoffs'} onClose={closePanel}>
+        } wide={panel === 'files' || panel === 'tasks' || panel === 'search' || panel === 'usage' || panel === 'handoffs'} onClose={closeDialog}>
           {panel === 'projects' && <ProjectPanel data={data} onProject={chooseProject} onChat={chooseChat} onCreate={(target) => openPanel(target)} />}
           {panel === 'files' && projectId && !switching && <FilesPanel projectId={projectId} files={data[filesTab]} tab={filesTab} selected={selected}
             uploading={pending === 'upload'} uploads={data.uploads ?? []} progress={uploadProgress}
@@ -593,14 +600,18 @@ export default function Workspace() {
               {focusedTask && <button type="button" className="ag-link-button" onClick={() => changeTaskScope('project')}>查看此项目全部任务</button>}
             </TaskScopeTabs>
             {taskScope === 'attention' ? <AttentionList /> : projectId ?
-              <TasksPanel key={projectId + ':' + (focusedTask ?? '')} projectId={projectId} focus={focusedTask} onOpen={chooseChat} onRefresh={() => void refresh()}
-                onCrossReview={(task, tab) => { setHandoffTask({ id: task.id, title: task.title }); setHandoffTab(tab); openPanel('handoffs'); }} />
+              <TasksPanel key={projectId + ':' + (focusedTask ?? '')} projectId={projectId} focus={focusedTask} readOnly={!!activeProject?.archived}
+                onOpen={chooseChat} onRefresh={() => void refresh()} onCrossReview={(task, tab) => {
+                  setHandoffTask({ id: task.id, title: task.title, outputs: task.results.map((name) => 'outbox/' + name) });
+                  setHandoffTab(tab);
+                  openPanel('handoffs');
+                }} />
               : <p className="ag-muted">还没有项目任务。</p>}
           </>}
           {panel === 'search' && projectId && <SearchPanel key={projectId} projectId={projectId} onOpen={chooseChat} />}
           {panel === 'models' && projectId && !activeProject?.archived && <ModelsPanel key={projectId} projectId={projectId} selected={activeProject?.model} onChange={() => void refresh()} />}
           {panel === 'usage' && <UsagePanel />}
-          {panel === 'handoffs' && <HandoffPanel engine="antigravity" project={activeProject?.archived && !handoffTask ? null : projectId}
+          {panel === 'handoffs' && <HandoffPanel engine="antigravity" project={projectId} readOnly={!!activeProject?.archived}
             initial={handoffTab} initialRecord={handoffRecord} reviewTask={handoffTask} onUse={openHandoff} />}
           {panel === 'tools' && <div className="ag-tool-list">
             <button type="button" className="ag-button" disabled={!!activeProject?.archived} onClick={() => { setHandoffTask(undefined); setHandoffTab('send'); openPanel('handoffs'); }}><ArrowsLeftRight size={18} aria-hidden />转交给掌心助理</button>

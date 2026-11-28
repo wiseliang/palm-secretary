@@ -55,9 +55,6 @@
 }
 .handoff-compose select { min-height: 44px; padding: 7px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); }
 .handoff-report-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.task-cross-review { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 8px; }
-.task-cross-review button { min-height: 44px; padding: 5px 9px; color: var(--accent); border-radius: var(--radius-control); }
-.task-cross-review button:hover { background: var(--accent-soft); }
 .handoff-muted, .handoff-notes dd span { color: var(--muted); }
 .handoff-error { padding: 9px 12px; color: var(--ink); background: var(--paper); border-inline-start: 3px solid var(--warning); }
 .handoff-summary, .handoff-preview header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }

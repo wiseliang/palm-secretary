@@ -5,7 +5,7 @@ import { ArrowRight, ArrowsLeftRight, FileText, X } from '@phosphor-icons/react'
 
 export type HandoffEngine = 'palm' | 'antigravity';
 export type HandoffTab = 'send' | 'inbox' | 'history';
-export type ReviewSource = { id: string; title: string };
+export type ReviewSource = { id: string; title: string; outputs?: string[] };
 type ReviewTask = ReviewSource & { outputs: string[]; verification?: { status: string; passed: number; failed: number } };
 type ReportOutcome = 'passed' | 'findings' | 'blocked';
 type Report = { outcome: ReportOutcome; text: string; submitted: number };
@@ -94,10 +94,11 @@ export type HandoffProps = {
   engine: HandoffEngine; project?: string | null; initial: HandoffTab;
   initialRecord?: string;
   reviewTask?: ReviewSource;
+  readOnly?: boolean;
   onUse: (record: HandoffRecord, prompt: string) => void | Promise<void>;
 };
 
-export function HandoffPanel({ engine, project, initial, initialRecord, reviewTask, onUse }: HandoffProps) {
+export function HandoffPanel({ engine, project, initial, initialRecord, reviewTask, readOnly, onUse }: HandoffProps) {
   const [tab, setTab] = useState(initial);
   const [records, setRecords] = useState<HandoffRecord[]>([]);
   const [detail, setDetail] = useState<Detail>();
@@ -116,6 +117,8 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
   const reportId = useId();
   const destination = engine === 'palm' ? 'antigravity' : 'palm';
   const inventory = scanned && scanned.project === project ? scanned.inventory : undefined;
+  const taskOutputs = new Set(reviewTask?.outputs);
+  const unavailableOutputs = inventory ? [...taskOutputs].filter((path) => !inventory.files.some((file) => file.path === path)) : [];
   const total = inventory && inventoryTotal(inventory, excluded, sourcePaths);
   const overSize = Boolean(total && inventory && total.bytes > inventory.maxBytes);
   const overCount = Boolean(total && inventory && total.count > inventory.maxFiles);
@@ -167,7 +170,7 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
 
   function draft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!project || !notes.trim()) return;
+    if (!project || readOnly || !notes.trim()) return;
     void work(async () => {
       setPreview(undefined);
       if (!inventory) {
@@ -234,7 +237,7 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
   return <section className="handoff">
     <div className="handoff-tabs" aria-label="接替操作">
       {(reviewTask ? ['send', 'history'] as const : Object.keys(tabs) as HandoffTab[]).map((name) => <button key={name} type="button"
-        disabled={busy} aria-pressed={tab === name} onClick={() => switchTo(name)}>{reviewTask ? name === 'send' ? '发起复核' : '复核记录' : tabs[name]}</button>)}
+        disabled={busy || (name === 'send' && readOnly)} aria-pressed={tab === name} onClick={() => switchTo(name)}>{reviewTask ? name === 'send' ? '发起复核' : '复核记录' : tabs[name]}</button>)}
     </div>
     {error && <p className="handoff-error" role="alert">{error}</p>}
     {detail?.reviewError && <p className="handoff-error" role="status">{detail.reviewError}</p>}
@@ -331,7 +334,7 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
           <button className="handoff-action" type="button" disabled={busy}
             onClick={() => confirmRestore ? act('restore') : setConfirmRestore(true)}>{confirmRestore ? '确认恢复' : '恢复到合入前'}</button>}
       </div>
-    </> : tab === 'send' ? project ?
+    </> : tab === 'send' ? project && !readOnly ?
       <form className="handoff-compose" onSubmit={draft}>
         {reviewTask && <h3>{reviewTask.title}</h3>}
         {reviewTask && <p className="handoff-muted">送审使用当前项目的快照。接收后由你发送复核任务和提交报告。</p>}
@@ -346,6 +349,10 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
           {inventory.git && <p className="handoff-muted">
             Git 版本包 {inventory.bundleSize > inventory.maxBytes ? `超过 ${fileSize(inventory.maxBytes)}` : fileSize(inventory.bundleSize)}，已提交文件随版本整体转交。
           </p>}
+          {!!unavailableOutputs.length && <details className="handoff-omitted">
+            <summary>{unavailableOutputs.length} 项任务成果不在当前清单</summary>
+            <ul>{unavailableOutputs.map((path) => <li key={path}>{path}</li>)}</ul>
+          </details>}
           {(overSize || overCount) && <p className="handoff-error" role="status">
             {inventory.bundleSize > inventory.maxBytes ? 'Git 版本包已经超限，请先精简仓库版本或历史。' :
               `本次${overSize && overCount ? '文件大小和数量' : overSize ? '合计大小' : '文件数量'}超限。请减少勾选的文件或 Git 改动。`}
@@ -359,6 +366,7 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
                   <input type="checkbox" checked={!excluded.includes(file.path)} disabled={file.locked || busy}
                     onChange={(event) => setExcluded(choose(excluded, file.path, !event.target.checked))} />
                   <span>{file.path.slice(section.length + 1)}
+                    {taskOutputs.has(file.path) && <small>本任务成果</small>}
                     {file.size > inventory.maxBytes && <small>单个文件超出快照上限</small>}
                   </span><small>{fileSize(file.size)}</small>
                 </label>)}
@@ -392,7 +400,7 @@ export function HandoffPanel({ engine, project, initial, initialRecord, reviewTa
               reviewTask ? '预览复核副本' : `预览转交给${names[destination]}`}
           </button>
         </div>
-      </form> : <p className="handoff-muted">先选择一个项目，再转交。</p> : <>
+      </form> : <p className="handoff-muted">{readOnly ? '恢复归档项目后可发起转交。' : '先选择一个项目，再转交。'}</p> : <>
       {!list.length && <p className="handoff-muted">{busy ? '正在读取…' : tab === 'inbox' ? '暂无待接手项目。' : '暂无接替记录。'}</p>}
       <ul className="handoff-records">{list.map((record) => <li key={record.id}>
         <button type="button" disabled={busy} onClick={() => view(record)}>

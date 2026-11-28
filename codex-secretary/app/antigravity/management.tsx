@@ -3,8 +3,9 @@
 import { ArrowClockwise, ArrowRight, DownloadSimple, MagnifyingGlass } from '@phosphor-icons/react';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
-  downloadHref, get, post, type Catalog, type Match, type QuotaWindow, type Task, type TurnStatus, type Usage,
+  canPreview, downloadHref, get, post, previewHref, type Catalog, type Match, type QuotaWindow, type Task, type TurnStatus, type Usage,
 } from './api';
+import { TaskResultsCard } from '../task-results';
 
 export const statusText: Record<TurnStatus, string> = {
   queued: '排队中', running: '执行中', waiting: '等待审批', cancelling: '正在停止',
@@ -27,8 +28,8 @@ function Message({ error }: { error: string }) {
 
 type TaskPage = { tasks: Task[]; next: number | null };
 
-export function TasksPanel({ projectId, focus, onOpen, onRefresh, onCrossReview }: {
-  projectId: string; focus?: string; onOpen: (chatId: string, turnId: string) => void; onRefresh: () => void;
+export function TasksPanel({ projectId, focus, readOnly, onOpen, onRefresh, onCrossReview }: {
+  projectId: string; focus?: string; readOnly?: boolean; onOpen: (chatId: string, turnId: string) => void; onRefresh: () => void;
   onCrossReview: (task: Task, tab: 'send' | 'history') => void;
 }) {
   const [page, setPage] = useState<TaskPage>({ tasks: [], next: null });
@@ -102,7 +103,7 @@ export function TasksPanel({ projectId, focus, onOpen, onRefresh, onCrossReview 
             </div>
             <p className="ag-muted">{[task.chat_title, localTime(task.started ?? task.created), task.model].filter(Boolean).join(' · ')}</p>
             {task.details && <p className="ag-muted">{task.details}</p>}
-            {task.results.length > 0 && (
+            {(task.status !== 'completed' || !!task.needs_review) && task.results.length > 0 && (
               <ul className="ag-result-links" aria-label="任务期间的成果">
                 {task.results.map((name) => <li key={name}><a href={downloadHref(projectId, name)} download={name}>{name}</a></li>)}
               </ul>
@@ -110,11 +111,13 @@ export function TasksPanel({ projectId, focus, onOpen, onRefresh, onCrossReview 
             <div className="ag-panel-actions">
               <button type="button" className="ag-link-button" onClick={() => onOpen(task.chat_id, task.id)}>查看对话 <ArrowRight size={14} /></button>
               {!!task.needs_review && <button type="button" className="ag-button" disabled={busy} onClick={() => void inspect(task.id)}>核对成果</button>}
-              {task.status === 'completed' && <>
-                <button type="button" className="ag-button" onClick={() => onCrossReview(task, 'send')}>请掌心助理复核</button>
-                <button type="button" className="ag-link-button" onClick={() => onCrossReview(task, 'history')}>复核记录</button>
-              </>}
             </div>
+            {task.status === 'completed' && !task.needs_review && <TaskResultsCard
+              files={task.results.map((name) => ({
+                path: 'outbox/' + name, name, download: downloadHref(projectId, name),
+                preview: canPreview(name) ? previewHref(projectId, 'outbox', name) : undefined,
+              }))}
+              reviewLabel="请掌心助理复核" readOnly={readOnly} onReview={(tab) => onCrossReview(task, tab)} />}
             {review?.id === task.id && (
               <div className="ag-review">
                 <p>{review.files === null ? '没有可比较的任务基线。请到成果里确认文件。' :
