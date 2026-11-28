@@ -5,6 +5,7 @@ import path from 'node:path';
 import { submissionEvidence, reconcileTurn } from '../dist-server/task-reconciliation.js';
 import { ProjectStore } from '../dist-server/project-store.js';
 import { TaskReconciler } from '../dist-server/task-reconciler.js';
+import { stopTestProcess } from './stop-test-process.mjs';
 
 const history = (...turns) => ({ thread: { id: 'thread', turns } });
 const turn = (id, status = 'completed', text = 'input') => ({ id, status, items: [{ type: 'userMessage', content: [{ type: 'text', text }] }] });
@@ -96,6 +97,7 @@ let server;
 let socket;
 try {
   server = spawn(process.execPath, ['dist-server/index.js'], {
+    detached: process.platform !== 'win32',
     env: { ...process.env, WORKSPACE_ROOT: apiWorkspace, APP_PORT: '4595', APP_HOST: '127.0.0.1', APP_ORIGIN: origin,
       APP_PASSWORD_HASH: await hashPassword('reconciliation-test'), SESSION_SECRET: 'reconciliation-test-secret',
       CODEX_BIN: process.execPath, CODEX_ARGS_PREFIX_JSON: JSON.stringify([path.resolve('tests/mock-app-server.mjs')]),
@@ -136,6 +138,6 @@ try {
   console.log('v025 missing receipt HTTP/WS recovery passed');
 } finally {
   socket?.terminate();
-  if (server && server.exitCode === null) { const exited = once(server, 'exit'); server.kill('SIGTERM'); await exited; }
+  await stopTestProcess(server);
   await rm(apiWorkspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

@@ -84,9 +84,11 @@
 .ag-icon-button:not(:disabled):hover { color: var(--ag-accent); background: var(--ag-soft); }
 .ag-mobile-projects { display: none; }
 .ag-queue { white-space: nowrap; display: flex; align-items: center; gap: 4px; padding: 3px 5px; font-size: 12px; color: var(--muted); }
+.ag-timeline-frame { position: relative; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr); }
 .ag-timeline { min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; }
 .ag-timeline-inner { min-height: 100%; padding: 28px var(--ag-gutter); display: flex; flex-direction: column; }
 .ag-timeline-inner > * { width: min(100%, var(--ag-content)); margin-inline: auto; }
+.ag-reply-jump { position: absolute; z-index: 2; inset-inline-start: 50%; bottom: 10px; transform: translateX(-50%); }
 .ag-gate { grid-area: main; display: grid; place-content: center; justify-items: center; gap: 15px; padding: 20px; overflow: auto; }
 .ag-loading { color: var(--muted); }
 .ag-empty { width: min(100%, var(--ag-content)); padding-block: clamp(16px, 5vh, 64px); display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 14px; row-gap: 13px; justify-items: start; }

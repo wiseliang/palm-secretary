@@ -18,7 +18,7 @@ assert.match(styles, /\.global-notice\s*\{[^}]*position:\s*fixed/s);
 
 assert.match(
   page,
-  /async function openGitReview\(\)\s*\{\s*setView\("history"\);\s*setGitOpen\(true\);\s*await loadGitStatus\(false\);/s,
+  /async function openGitReview\(\)\s*\{\s*changeTaskScope\('project'\);\s*setView\("history"\);\s*setGitOpen\(true\);\s*await loadGitStatus\(false\);/s,
   "代码变更入口应导航到记录页并打开审核面板",
 );
 assert.match(page, /setOpenMenu\(undefined\);\s*void openGitReview\(\);/);

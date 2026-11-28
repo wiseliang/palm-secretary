@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#edf3fb">
+  <meta name="description" content="掌心助理项目发布页。打开网页工作台、下载 Android 内测包，查看 Codex、Antigravity、项目文件和接替复核的功能及使用说明。">
+  <title>掌心助理 · 发布与下载</title>
+  <link rel="icon" href="../icon-192.png">
+  <style>
+    :root{color-scheme:light;--sky:#edf3fb;--paper:#f8fafd;--white:#fff;--ink:#10253f;--muted:#445b75;--line:#cbd8e6;--blue:#205bc1;--deep:#112b49;--light:#e6f0ff;--mint:#e5f0ee;--sand:#eef0f6;font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+    *,*::before,*::after{box-sizing:border-box}
+    body{margin:0;background:var(--paper);color:var(--ink);line-height:1.65}
+    h1,h2,h3,p,figure{margin:0}
+    a{color:var(--blue);text-underline-offset:.24em}
+    a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid #d2752e;outline-offset:4px}
+    img{display:block;width:100%;height:auto}
+    button{font:inherit}
+    .wrap{width:min(1176px,calc(100% - 80px));margin-inline:auto}
+    .skip{position:absolute;top:8px;left:8px;z-index:10;padding:8px 12px;background:var(--white);transform:translateY(-180%)}
+    .skip:focus-visible{transform:none}
+    .mast{background:var(--sky);border-bottom:1px solid var(--line)}
+    .mast .wrap,.foot .wrap{min-height:70px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 18px}
+    .brand{display:inline-flex;align-items:center;gap:10px;min-height:44px;font-size:16px;font-weight:800;color:var(--ink);text-decoration:none}
+    .brand img{width:32px;height:32px;border-radius:9px}
+    nav,.links{display:flex;flex-wrap:wrap;gap:4px 24px;align-items:center}
+    nav a,.links a{display:inline-flex;align-items:center;min-height:44px;font-size:13px;font-weight:680;color:var(--muted);text-decoration:none}
+    nav a:hover,.links a:hover{text-decoration:underline;color:var(--blue)}
+    .hero-zone{background:var(--sky);border-bottom:1px solid var(--line)}
+    .hero{display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,.98fr);align-items:center;gap:52px;padding-block:64px 70px}
+    .edition{font-size:14px;font-weight:750;color:var(--blue);margin-bottom:14px}
+    h1{font-size:clamp(42px,5.4vw,76px);line-height:1.14;letter-spacing:-.055em;font-weight:850}
+    .lead{max-width:29em;margin-top:25px;color:var(--muted);font-size:17px;line-height:1.8}
+    .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}
+    .button{min-height:48px;display:inline-flex;align-items:center;justify-content:center;padding:8px 16px;border:1px solid #aebfd4;border-radius:8px;background:var(--white);font-size:14px;font-weight:760;text-decoration:none;color:var(--ink)}
+    .button.primary{background:var(--blue);border-color:var(--blue);color:var(--white)}
+    .button:hover{box-shadow:inset 0 0 0 1px currentColor}
+    .version-line{margin-top:15px;font-size:12px;color:var(--muted)}
+    .phones{padding:24px clamp(12px,2vw,30px) 16px;border-radius:28px 28px 12px 12px;background:var(--deep);box-shadow:0 18px 42px #0f2c4e28;color:#eaf3ff}
+    .phone-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.9fr);align-items:start;gap:clamp(8px,2vw,19px)}
+    .phone-grid>div:first-child{padding-top:21px}
+    .phone-label{display:block;margin:0 0 8px 5px;font-size:12px;font-weight:740}
+    .shot{width:100%;display:block;padding:0;border:0;background:transparent;text-align:left;cursor:zoom-in}
+    .phone-grid .shot{border:1px solid #6b89ad;border-radius:17px;padding:5px;background:#23486b}
+    .phone-grid img{border-radius:12px}
+    .phones figcaption{margin-top:13px;font-size:11px;color:#d5e4f7}
+    section[id]{scroll-margin-top:16px}
+    .section{padding-block:57px 66px}
+    h2{font-size:clamp(29px,4.1vw,51px);line-height:1.22;letter-spacing:-.04em}
+    .section-note{max-width:40em;margin-top:12px;color:var(--muted)}
+    .update{display:grid;grid-template-columns:minmax(150px,.7fr) minmax(0,1.3fr);gap:16px 32px;padding-block:27px;border-bottom:1px solid var(--line)}
+    .update h2{font-size:24px}.update time{display:block;margin-top:5px;color:var(--muted);font-size:13px}
+    .update ul{margin:0;padding-left:21px;color:var(--muted);font-size:14px}.update li+li{margin-top:6px}.update strong{color:var(--ink)}
+    .update a{display:inline-flex;align-items:center;min-height:44px;font-size:14px}
+    .features{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px;margin-top:28px}
+    .feature{min-width:0;display:flex;flex-direction:column;border-bottom:1px solid var(--line)}
+    .visual{height:264px;display:grid;align-content:start;justify-items:center;overflow:hidden;border:1px solid var(--line);border-radius:16px 16px 7px 7px;background:var(--light);padding:18px 18px 0}
+    .visual.mint{background:var(--mint)}
+    .visual.sand{background:var(--sand)}
+    .visual .shot{width:min(100%,285px);border:1px solid #adbfd4;border-radius:10px;overflow:hidden;background:#f8f9fc}
+    .visual .shot:hover,.photo:hover{outline:2px solid var(--blue);outline-offset:2px}
+    .feature-copy{padding:18px 4px 24px}
+    h3{font-size:clamp(20px,2.6vw,28px);line-height:1.3;letter-spacing:-.02em}
+    .feature p{max-width:36em;margin-top:9px;color:var(--muted);font-size:15px}
+    .feature ul{margin:11px 0 0;padding-left:21px;color:var(--muted);font-size:14px}
+    .feature li+li{margin-top:4px}
+    .transfer{background:var(--deep);color:#f3f7ff}
+    .transfer .wrap{display:grid;grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr);gap:70px;align-items:center}
+    .transfer .section-note,.transfer p{color:#cadbf0}
+    .flow{margin:25px 0 17px;padding:0;list-style:none;counter-reset:handoff}
+    .flow li{position:relative;padding:0 0 19px 46px;counter-increment:handoff}
+    .flow li::before{position:absolute;left:0;top:1px;display:grid;place-items:center;width:29px;height:29px;border:1px solid #7c9cc1;border-radius:50%;color:#eafaFF;font-size:12px;font-weight:760;content:counter(handoff)}
+    .flow li:not(:last-child)::after{position:absolute;left:14px;top:35px;bottom:3px;border-inline-start:1px solid #6a86aa;content:""}
+    .flow p{margin-top:3px;font-size:14px}
+    .transfer a{color:#e6f1ff;display:inline-flex;min-height:44px;align-items:center}
+    .transfer figure{width:min(100%,360px);margin-inline:auto}
+    .photo{overflow:hidden;border:1px solid #839bb8;border-radius:13px}
+    .transfer figure img{max-height:450px;object-fit:cover;object-position:center}
+    .transfer figcaption{margin-top:9px;color:#cadbf0;font-size:12px}
+    .extra{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 35px;margin-top:19px}
+    .extra article{padding:16px 0 21px;border-top:1px solid var(--line)}
+    .extra h3{font-size:21px}
+    .extra p{margin-top:9px;color:var(--muted);font-size:14px}
+    .downloads{border-top:1px solid var(--line);background:var(--sky)}
+    .download-list{margin-top:25px;border-block:1px solid var(--line)}
+    .download-list article{display:grid;grid-template-columns:minmax(150px,.62fr) minmax(0,1.25fr) minmax(0,.72fr);align-items:center;gap:12px 25px;padding:18px 0}
+    .download-list article+article{border-top:1px solid var(--line)}
+    .download-list h3{font-size:22px}
+    .download-list p{font-size:14px;color:var(--muted)}
+    .download-list .links{gap:0 16px}
+    .download-list .links a{color:var(--blue)}
+    .install{max-width:760px;margin:27px 0 0;color:var(--muted);font-size:14px}
+    .install summary{display:list-item;min-height:44px;padding:10px 0;color:var(--ink);font-weight:750;cursor:pointer}
+    .install p{margin:0 0 10px 16px}
+    .foot{border-top:1px solid var(--line)}
+    .foot p{color:var(--muted);font-size:13px}
+    .zoom{width:min(91vw,760px);max-height:91dvh;padding:0;border:1px solid var(--line);border-radius:14px;color:var(--ink)}
+    .zoom::backdrop{background:#102138d4}
+    .zoom form{position:sticky;top:0;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 14px;background:var(--white);border-bottom:1px solid var(--line)}
+    .zoom button{min-height:44px;color:var(--blue);background:var(--white);border:0;cursor:pointer}
+    .zoom img{width:auto;max-width:100%;max-height:78dvh;margin:0 auto;object-fit:contain}
+    @media(max-width:950px){.wrap{width:calc(100% - 48px)}.hero{gap:23px}.transfer .wrap{gap:30px}}
+    @media(max-width:720px){
+      .wrap{width:calc(100% - 32px)}.mast .wrap{min-height:62px}nav{gap:4px 12px}.brand{font-size:14px}.brand img{width:27px;height:27px}
+      .hero,.transfer .wrap{grid-template-columns:minmax(0,1fr);gap:26px}.hero{padding-block:33px 39px}
+      h1{font-size:clamp(37px,8.4vw,62px)}.lead{margin-top:17px;font-size:15px}.actions{margin-top:19px}.edition{margin-bottom:10px}
+      .phones{width:min(100%,505px);margin-inline:auto;padding-top:16px}
+      .section{padding-block:39px 45px}.features{gap:22px;margin-top:20px}
+      .update{grid-template-columns:minmax(0,1fr);gap:12px}
+      .visual{height:210px;padding:12px 12px 0}.feature-copy{padding:15px 0 19px}
+      .download-list article{grid-template-columns:minmax(0,1fr);gap:5px;padding:12px 0}
+      .download-list .links{justify-self:start}.extra{gap:8px 21px}
+    }
+    @media(max-width:510px){.features,.extra{grid-template-columns:minmax(0,1fr)}.visual{height:250px}.mast nav a{font-size:12px}}
+    @media(max-width:360px){.wrap{width:calc(100% - 24px)}nav{gap:5px 9px}.brand{gap:5px}}
+  </style>
+</head>
+<body>
+  <a href="#main" class="skip">跳到主要内容</a>
+  <header class="mast"><div class="wrap">
+    <a class="brand" href="#main"><img src="../icon-192.png" width="32" height="32" alt="">掌心助理</a>
+    <nav aria-label="发布页导航"><a href="#features">项目功能</a><a href="#downloads">下载与版本</a><a href="../guide.html">图文指南</a></nav>
+  </div></header>
+
+  <main id="main">
+    <div class="hero-zone">
+      <section class="hero wrap" aria-labelledby="release-title">
+        <div>
+          <p class="edition">掌心助理发布与下载</p>
+          <h1 id="release-title">把开发工作台<br>带到手机上</h1>
+          <p class="lead">在手机上给 Codex 发任务，用 Antigravity 接着做或独立复核。项目的对话、附件和成果都能在网页工作台里继续处理。</p>
+          <div class="actions">
+            <a class="button primary" href="https://ai.wiseliang.cloud/">打开网页工作台</a>
+            <a class="button" href="https://github.com/wiseliang/palm-secretary/releases/download/android-v0.13.11/app-debug.apk">下载 Android 内测包</a>
+          </div>
+          <p class="version-line">Web / API 主线 0.17.5　·　Android 已发布内测包 0.13.11</p>
+        </div>
+        <figure class="phones" aria-label="两个工作台的手机界面">
+          <div class="phone-grid">
+            <div><span class="phone-label">掌心助理 · 开发任务</span><button type="button" class="shot" aria-label="放大掌心助理截图"><img src="../guide/palm-chat.webp" alt="掌心助理手机对话页面，展示文件页改动及开发结果卡片。" width="780" height="1400" fetchpriority="high"></button></div>
+            <div><span class="phone-label">Antigravity · 独立复核</span><button type="button" class="shot" aria-label="放大 Antigravity 截图"><img src="../guide/antigravity-chat.webp" alt="Antigravity 手机对话页面，展示对文件页改动的独立复核结论。" width="780" height="1400"></button></div>
+          </div>
+          <figcaption>同一项改动的执行与复核示例。点击截图可放大。</figcaption>
+        </figure>
+      </section>
+    </div>
+
+    <section class="wrap update" id="latest" aria-labelledby="latest-title">
+      <div><h2 id="latest-title">本次网页更新</h2><time datetime="2026-11-28">2026 年 11 月 28 日</time></div>
+      <div>
+        <ul>
+          <li><strong>阅读跟随</strong>。掌心助理和 Antigravity 在底部跟随新回复，翻看历史或选中文字时保留阅读位置。</li>
+          <li><strong>手机键盘</strong>。软键盘打开时暂停自动贴底，轻滑也能离开最新回复。</li>
+          <li><strong>回复顺序</strong>。掌心助理在补回延迟消息时，按所属轮次合并实时回复与历史记录。</li>
+        </ul>
+        <a href="../guide.html#reading">查看长回复阅读说明</a>
+      </div>
+    </section>
+
+    <section class="wrap section" id="features">
+      <h2>项目里能做什么</h2>
+      <p class="section-note">从发起任务到验收成果，按项目保留上下文。需要换一个 Agent 时，可以把工作交给另一侧。</p>
+      <div class="features">
+        <article class="feature">
+          <figure class="visual"><button type="button" class="shot" aria-label="放大 Codex 对话截图"><img src="../guide/palm-chat.webp" width="780" height="1400" loading="lazy" alt="手机上的掌心助理项目、任务导航与 Codex 对话。"></button></figure>
+          <div class="feature-copy"><h3>给 Codex 发任务</h3><p>在「任务」里选项目，描述目标和验收条件，也可附上图片或文档。</p><ul><li>查看实时回复与执行过程，必要时停止任务。</li><li>在「历史」找回原对话，搜索项目内的任务和可读取的文本。</li><li>从运行环境切换模型与推理强度，查看额度。</li></ul></div>
+        </article>
+        <article class="feature">
+          <figure class="visual mint"><button type="button" class="shot" aria-label="放大 Antigravity 工作台截图"><img src="../guide/antigravity-chat.webp" width="780" height="1400" loading="lazy" alt="Antigravity 的对话、任务、文件和接替入口，以及一条复核对话。"></button></figure>
+          <div class="feature-copy"><h3>切换到 Antigravity</h3><p>从导航打开另一侧工作台，沿用掌心助理站点登录。</p><ul><li>首次连接自己的 Google 账号，完成后可在手机网页发任务。</li><li>项目内切换可用模型，查看余额与配额。</li><li>从账号面板检查登录或测试对话是否可用。</li></ul></div>
+        </article>
+        <article class="feature">
+          <figure class="visual sand"><button type="button" class="shot" aria-label="放大成果文件列表"><img src="../guide/palm-files.webp" width="780" height="1400" loading="lazy" alt="掌心助理文件页默认显示成果，提供预览与下载。"></button></figure>
+          <div class="feature-copy"><h3>按项目取成果</h3><p>打开「文件」默认看成果。可预览支持的格式、下载文件，或切到附件区找原始材料。</p><ul><li>在任务成果卡里找到某次执行对应的文件。</li><li>Antigravity 的大附件支持分片上传和恢复传输。</li></ul></div>
+        </article>
+        <article class="feature">
+          <figure class="visual mint"><button type="button" class="shot" aria-label="放大开发结果卡片"><img src="../guide/palm-result.webp" width="1156" height="1012" loading="lazy" alt="开发结果卡片包含文件变更、本地验证、Git 分支和文件列表。"></button></figure>
+          <div class="feature-copy"><h3>核对开发结果</h3><p>掌心助理的开发结果卡记录本轮改动、验证命令与任务结束时的 Git 状态。</p><ul><li>可展开本次修改的文件，或查看当前工作区。</li><li>远程可查时，显示匹配提交的 PR 与 CI。</li></ul></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section transfer" id="handoff">
+      <div class="wrap">
+        <div>
+          <h2>同一个项目，换一侧接着做</h2>
+          <p class="section-note">继续开发用「项目接替」。若只想让另一侧独立检查，从已完成任务的成果卡发起复核。</p>
+          <ol class="flow">
+            <li><strong>来源侧确认范围</strong><p>填写交接或复核说明，检查要带过去的文件。</p></li>
+            <li><strong>目标侧确认接收</strong><p>在「接替」查看待接手内容，接收后打开对话。</p></li>
+            <li><strong>手动提交复核报告</strong><p>完成检查后提交报告，原任务的「复核记录」可以回看。</p></li>
+          </ol>
+          <a href="../guide.html#workflow">查看图文操作步骤</a>
+        </div>
+        <figure><button type="button" class="shot photo" aria-label="放大任务接替截图"><img src="../guide/handoff-review.webp" width="780" height="1460" loading="lazy" alt="项目接替面板显示修复手机文件页的待复核任务、复核范围和送审版本。"></button><figcaption>待复核记录保留送审版本与来源侧验证。</figcaption></figure>
+      </div>
+    </section>
+
+    <section class="section wrap" id="resources">
+      <h2>把已有资料带进对话</h2>
+      <div class="extra">
+        <article><h3>知识库</h3><p>从知识库挑选相关笔记，把引用带回掌心助理对话，随任务一起发送。</p></article>
+        <article><h3>掌心工作簿联动</h3><p>绑定总结只读授权后，可以在掌心助理里按时间或项目查询工作记录、总结并回查出处。</p></article>
+      </div>
+    </section>
+
+    <section class="section downloads" id="downloads">
+      <div class="wrap">
+        <h2>下载与版本</h2>
+        <p class="section-note">网页可以直接打开。客户端单独发布，安装包和版本说明以 GitHub 对应条目为准。</p>
+        <div class="download-list">
+          <article><h3>Web / API</h3><p>主线版本基于 0.17.5。用浏览器打开工作台，从掌心助理导航切到 Antigravity。</p><div class="links"><a href="https://ai.wiseliang.cloud/">打开网页</a><a href="https://ai.wiseliang.cloud/antigravity">进入 Antigravity</a></div></article>
+          <article><h3>Android</h3><p>可下载的版本为 0.13.11 内测版，约 47 MB。安装后用服务站点账号进入工作台。</p><div class="links"><a href="https://github.com/wiseliang/palm-secretary/releases/download/android-v0.13.11/app-debug.apk">下载 APK</a><a href="https://github.com/wiseliang/palm-secretary/releases/tag/android-v0.13.11">内测版说明</a></div></article>
+          <article><h3>HarmonyOS NEXT</h3><p>提供 0.1.1 客户端源码。文件选择、下载和通知仍需在目标真机上验证。</p><div class="links"><a href="https://github.com/wiseliang/palm-secretary/tree/main/palm-secretary-harmony">查看源码与构建方法</a></div></article>
+          <article><h3>自行部署</h3><p>查看主分支源码与发布记录。已有服务端的部署、反向代理与升级说明。</p><div class="links"><a href="https://github.com/wiseliang/palm-secretary/tree/main">项目主分支</a><a href="https://github.com/wiseliang/palm-secretary/releases">发布记录</a><a href="https://github.com/wiseliang/palm-secretary/blob/main/codex-secretary/deploy/README-SERVER.md">服务端部署</a></div></article>
+        </div>
+        <details class="install"><summary>怎样安装 Android 内测包？</summary><p>下载 APK 后，在手机上打开安装包并按系统提示操作。已有内测版时，安装包签名一致才能覆盖更新。遇到签名冲突，可先使用网页并核对原安装渠道。</p></details>
+      </div>
+    </section>
+  </main>
+  <footer class="foot"><div class="wrap"><p>掌心助理 · 项目发布页</p><div class="links"><a href="../guide.html">图文使用指南</a><a href="https://github.com/wiseliang/palm-secretary">GitHub 仓库</a></div></div></footer>
+  <dialog class="zoom" aria-labelledby="zoom-title"><form method="dialog"><strong id="zoom-title">界面截图</strong><button type="submit">关闭大图</button></form><img alt=""></dialog>
+  <script>
+    const zoom = document.querySelector('.zoom');
+    const enlarged = zoom.querySelector('img');
+    for (const button of document.querySelectorAll('button.shot')) {
+      button.addEventListener('click', () => {
+        const screenshot = button.querySelector('img');
+        enlarged.src = screenshot.src;
+        enlarged.alt = screenshot.alt;
+        zoom.showModal();
+      });
+    }
+    zoom.addEventListener('click', (event) => {
+      if (event.target === zoom) {
+        const bounds = zoom.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) zoom.close();
+      }
+    });
+  </script>
+</body>
+</html>

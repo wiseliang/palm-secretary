@@ -22,6 +22,25 @@ assert.equal(applyAgentText(messages, { turnId: 't', itemId: 'one', text: 'late'
 assert.equal(mergeSnapshot(messages, messages), messages);
 const reversed = [messages[1], messages[0]];
 assert.deepEqual(mergeSnapshot(reversed, messages).map(item => item.itemId), ['one', 'two'], 'snapshot corrects out-of-order live replies');
+const earlierQuestion = { id: 'earlier:u', turnId: 'earlier', itemId: 'u', role: 'user', text: '旧问题' };
+const earlierAnswer = { id: 'earlier:a', turnId: 'earlier', itemId: 'a', role: 'assistant', text: '旧回复' };
+const laterAnswer = { id: 'later:a', turnId: 'later', itemId: 'a', role: 'assistant', text: '新回复', pending: true };
+const draft = { id: 'unconfirmed', role: 'assistant', text: '', pending: true };
+assert.deepEqual(mergeSnapshot([earlierQuestion, laterAnswer], [earlierQuestion, earlierAnswer]),
+  [earlierQuestion, earlierAnswer, laterAnswer], 'a delayed snapshot fills the earlier turn before live output');
+assert.deepEqual(mergeSnapshot([earlierQuestion, laterAnswer, earlierAnswer], [earlierQuestion, earlierAnswer]),
+  [earlierQuestion, earlierAnswer, laterAnswer], 'keep each turn together when the snapshot omits newer live replies');
+assert.deepEqual(mergeSnapshot([laterAnswer], [{ ...laterAnswer, id: 'later:u', itemId: 'u', role: 'user' }]).map(item => item.role),
+  ['user', 'assistant'], 'a recovered prompt precedes its existing streamed answer');
+const secondAnswer = { ...earlierAnswer, id: 'earlier:b', itemId: 'b', text: '中间回复' };
+const thirdAnswer = { ...earlierAnswer, id: 'earlier:c', itemId: 'c', text: '后续回复', pending: true };
+assert.deepEqual(mergeSnapshot([earlierQuestion, earlierAnswer, thirdAnswer], [earlierQuestion, earlierAnswer, secondAnswer]),
+  [earlierQuestion, earlierAnswer, secondAnswer, thirdAnswer], 'an incomplete snapshot can also fill gaps within a turn');
+assert.deepEqual(mergeSnapshot([earlierQuestion, earlierAnswer, thirdAnswer, laterAnswer], [earlierQuestion, earlierAnswer, secondAnswer, laterAnswer]),
+  [earlierQuestion, earlierAnswer, secondAnswer, thirdAnswer, laterAnswer], 'an anchor in a later turn cannot shift the gap past live text');
+const lateLive = applyAgentText([earlierQuestion, laterAnswer, draft], { turnId: 'earlier', itemId: 'a', text: '旧回复' });
+assert.deepEqual(lateLive.map(item => item.id), [earlierQuestion.id, earlierAnswer.id, laterAnswer.id, draft.id],
+  'late events remain in their own turn and leave the unconfirmed draft alone');
 console.log('PALM_V027_MESSAGE_SYNC_OK');
 
 const { readFileSync } = await import('node:fs');

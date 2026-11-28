@@ -8,6 +8,7 @@ import WebSocket from 'ws';
 import { ProjectStore } from '../dist-server/project-store.js';
 import { SessionStore } from '../dist-server/session-store.js';
 import { createSession, hashPassword } from '../dist-server/auth.js';
+import { stopTestProcess } from './stop-test-process.mjs';
 
 const workspace = await mkdtemp(path.join(tmpdir(), 'palm-reliability-'));
 let server;
@@ -107,6 +108,7 @@ try {
   await seed.rememberThread('uncertain-thread', uncertainProject.id, 'uncertain');
   await seed.rememberTask(`pending:${uncertainId}`, 'uncertain-thread', uncertainProject.id, 'uncertain', [], {}, uncertainId);
   server = spawn(process.execPath, ['dist-server/index.js'], {
+    detached: process.platform !== 'win32',
     env: { ...process.env, WORKSPACE_ROOT: apiWorkspace, APP_PORT: String(port), APP_HOST: '127.0.0.1', APP_ORIGIN: origin,
       APP_PASSWORD_HASH: await hashPassword('reliability-test'), SESSION_SECRET: secret,
       CODEX_BIN: process.execPath, CODEX_ARGS_PREFIX_JSON: JSON.stringify([path.resolve('tests/mock-app-server.mjs')]),
@@ -169,6 +171,6 @@ try {
 } finally {
   for (const socket of sockets) socket.terminate();
   if (bridge) await bridge.close();
-  if (server && server.exitCode === null) { const exited = once(server, 'exit'); server.kill('SIGTERM'); await exited; }
+  await stopTestProcess(server);
   await rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

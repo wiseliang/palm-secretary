@@ -516,3 +516,9 @@
   .panel-stage .file-list article > div:last-child { width: auto; flex-wrap: wrap; justify-content: end; }
   .panel-stage .file-list :is(a, button) { width: auto; min-width: 44px; white-space: nowrap; }
 }
+.login-guide { display: inline-flex; min-height: 44px; align-items: center; color: var(--accent); font-size: 13px; text-underline-offset: .24em; }
+.reply-jump { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 0 13px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-strong); color: var(--accent); box-shadow: var(--shadow-soft); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+.reply-jump:hover { border-color: var(--accent); }
+.reply-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.reply-jump-palm { position: fixed; z-index: 23; inset-inline-start: 50%; bottom: calc(var(--composer-height, 96px) + var(--mobile-bottom-inset, 0px) + 9px); transform: translateX(-50%); }
+@media (min-width: 760px) { .reply-jump-palm { inset-inline-start: calc(50% + 46px); } }

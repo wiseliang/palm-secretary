@@ -18,6 +18,7 @@ import { AttentionList, setTaskLocation, TaskScopeTabs } from '../attention';
 import { antigravityLoginHref } from '../login-return';
 import { composerKey, emptyDraft, useComposerDrafts } from './composer-drafts';
 import { useMobileViewport } from '../mobile-viewport';
+import { ReplyJump, useReplyFollow } from '../reply-follow';
 
 const suggestions = [
   { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
@@ -187,9 +188,7 @@ export default function Workspace() {
   const uploadController = useRef<AbortController | null>(null);
   const shell = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const timeline = useRef<HTMLDivElement>(null);
   const panelTrigger = useRef<HTMLElement | null>(null);
-  const followTail = useRef(true);
   const projectId = data?.projectId ?? null;
   const chatId = data?.chatId ?? null;
   const draftKey = projectId ? composerKey(projectId, chatId) : undefined;
@@ -207,14 +206,10 @@ export default function Workspace() {
   const currentJob = data?.active?.chat === chatId ? data?.active : null;
 
   useMobileViewport(true, shell);
+  const { contentRef: replyContentRef, showJump, jumpToLatest } = useReplyFollow(`${chatId ?? ''}:${focusedTurn ?? ''}`, {
+    nested: true, hold: Boolean(focusedTurn),
+  });
 
-  useEffect(() => {
-    followTail.current = true;
-  }, [chatId]);
-  useEffect(() => {
-    const pane = timeline.current;
-    if (pane && !focusedTurn && followTail.current) pane.scrollTop = pane.scrollHeight;
-  }, [data?.turns, chatId, data?.permission, focusedTurn]);
   useEffect(() => {
     if (!focusedTurn) return;
     const node = document.getElementById(`ag-turn-${focusedTurn}`);
@@ -392,7 +387,7 @@ export default function Workspace() {
       const confirmation = await post<{ id: string }>('turns', { chat: chatId, text: draft, attachments: selected, requestId });
       if (confirmation?.id !== requestId) throw new Error('尚未收到发送确认，可再试一次。');
       updateDraft(draftKey, (previous) => previous.requestId === requestId ? emptyDraft : previous);
-      followTail.current = true;
+      if (isCurrent(projectId, chatId)) jumpToLatest();
       await refresh();
     });
   }
@@ -481,11 +476,9 @@ export default function Workspace() {
                 <button type="button" className="ag-icon-button" aria-label="新建对话" disabled={!projectId || switching || !!activeProject?.archived} onClick={() => openPanel('chat')}><Plus size={22} /></button>
               </div>
             </div>
-            <div className="ag-timeline" ref={timeline} onScroll={() => {
-              const pane = timeline.current;
-              if (pane) followTail.current = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 100;
-            }}>
-              <div className="ag-timeline-inner">
+            <div className="ag-timeline-frame">
+              <div className="ag-timeline">
+                <div className="ag-timeline-inner" ref={replyContentRef} tabIndex={-1} role="region" aria-label="对话记录">
                 {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox}
                   onCancel={cancel} onRecovery={openPanel} onRetry={archived ? undefined : retry} />) :
                   data.engine === 'unknown' ? <EmptyConversation title="检查 Antigravity 连接" text="目前无法确认 Google 登录状态。" action="查看对话状态" onAction={() => openPanel('account')} /> :
@@ -498,12 +491,14 @@ export default function Workspace() {
                     if (requiresFiles && !selected.length) showFiles('inbox');
                     else composer.current?.focus();
                   }} />}
+                </div>
               </div>
+              {!focusedTurn && showJump && <ReplyJump className="ag-reply-jump" onJump={jumpToLatest} />}
             </div>
             <div className="ag-footer">
               <div className="ag-footer-inner">
                 <NoticeLine notice={panel ? null : notice ?? (fault ? { text: fault.message, error: true } : null)} />
-                {!!focusedTurn && <button type="button" className="ag-button" onClick={() => void refresh({ projectId, chatId })}>回到最新消息</button>}
+                {!!focusedTurn && <button type="button" className="ag-button" onClick={() => void refresh({ projectId, chatId })}>回到最新回复</button>}
                 {!panel && !switching && !!data.reviewCount && !focusedTurn && <button type="button" className="ag-button ag-review-open" onClick={() => openPanel('tasks')}>有 {data.reviewCount} 个中断任务待核对</button>}
                 {archived && <p className="ag-muted ag-archive-note">此范围已归档，可在「项目工具」中恢复。</p>}
                 {switching && fault && <button type="button" className="ag-button" onClick={() => void refresh()}>重试切换</button>}

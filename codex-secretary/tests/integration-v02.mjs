@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import WebSocket from 'ws';
 import { hashPassword } from '../dist-server/auth.js';
+import { stopTestProcess } from './stop-test-process.mjs';
 
 const root = process.cwd();
 const workspace = path.join(root, '.test-workspace-v02');
@@ -312,19 +312,7 @@ try {
   console.log('PALM_LIVE_INTERACTION_OK');
   console.log('PALM_V012_INTEGRATION_OK');
 } finally {
-  if (child.exitCode === null && child.signalCode === null) {
-    const exited = once(child, 'exit');
-    const signal = (name) => {
-      if (process.platform === 'win32') child.kill(name);
-      else {
-        try { process.kill(-child.pid, name); }
-        catch (error) { if (error.code !== 'ESRCH') throw error; }
-      }
-    };
-    const timeout = setTimeout(() => signal('SIGKILL'), 3000);
-    try { signal('SIGTERM'); await exited; }
-    finally { clearTimeout(timeout); }
-  }
+  await stopTestProcess(child);
   await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   if (stderr) process.stderr.write(stderr);
 }

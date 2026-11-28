@@ -62,6 +62,7 @@ import { TaskResultsCard } from './task-results';
 import { loginReturn } from './login-return';
 import WorkbookSettings from './workbook-settings';
 import { useMobileViewport } from './mobile-viewport';
+import { ReplyJump, useReplyFollow } from './reply-follow';
 import type { DevelopmentResult } from '../server/development-status';
 import type { DevelopmentTask } from '../server/project-store';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
@@ -1521,6 +1522,8 @@ export default function Home() {
   const [shareDialogBusy, setShareDialogBusy] = useState(false);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [threadId, setThreadId] = useState<string>();
+  const { contentRef: replyContentRef, showJump, jumpToLatest, pauseFollow } =
+    useReplyFollow(`${projectId}:${threadId ?? ''}`, { hold: Boolean(focusedMessageId) });
   const [turnId, setTurnId] = useState<string>();
   const [running, setRunning] = useState(false);
   const [deliveryState, setDeliveryState] = useState<DeliveryState>("idle");
@@ -3352,6 +3355,15 @@ export default function Home() {
   const openingThreadRef = useRef<string | null>(null);
   const [historyBefore, setHistoryBefore] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderAnchor = useRef<{ element: HTMLElement; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current;
+    olderAnchor.current = null;
+    if (anchor?.element.isConnected) {
+      window.scrollBy({ top: anchor.element.getBoundingClientRect().top - anchor.top, behavior: 'instant' });
+    }
+  }, [messages, historyBefore]);
 
   async function loadOlderHistory() {
     if (!threadId || !historyBefore || loadingOlder) return;
@@ -3365,6 +3377,14 @@ export default function Home() {
       const body = await response.json() as { history?: { hasMore: boolean; before: string | null } };
       if (generation !== navigationGenerationRef.current || threadIdRef.current !== target || projectIdRef.current !== targetProject) return;
       const older = messagesFromThread(body);
+      const anchor = [...document.querySelectorAll<HTMLElement>('.chat-list [data-message-id]')].find(element => {
+        const bounds = element.getBoundingClientRect();
+        return bounds.bottom > 0 && bounds.top < window.innerHeight;
+      });
+      if (anchor) {
+        pauseFollow();
+        olderAnchor.current = { element: anchor, top: anchor.getBoundingClientRect().top };
+      }
       setMessages(current => [...older.filter(item => !current.some(existing => existing.id === item.id)), ...current]);
       setHistoryBefore(body.history?.hasMore ? body.history.before : null);
     } catch {
@@ -3524,6 +3544,8 @@ export default function Home() {
     }
     streamRevisionRef.current++;
     const now = crypto.randomUUID();
+    setFocusedMessageId(undefined);
+    jumpToLatest();
     setMessages((items) => [
       ...items,
       { id: `${now}-u`, role: "user", text, attachments: sentAttachments },
@@ -4142,6 +4164,7 @@ export default function Home() {
             </button>
           </form>
           <p className="privacy-note">仅允许通过你的受保护域名访问</p>
+          <a className="login-guide" href="/release/index.html">发布与使用说明</a>
         </section>
       </main>
     );
@@ -5527,7 +5550,7 @@ export default function Home() {
                 </section>
               </>
             ) : (
-              <section className="chat-list" aria-live="polite">
+              <section className="chat-list" ref={replyContentRef} tabIndex={-1} aria-label="对话记录" aria-live="polite">
                 {historyBefore && <button disabled={loadingOlder} onClick={() => void loadOlderHistory()}>{loadingOlder ? "正在读取…" : "加载更早记录"}</button>}
                 {messages.map((message) => {
                   const task = message.turnId && lastMessageByTurn.get(message.turnId) === message.id
@@ -5609,6 +5632,10 @@ export default function Home() {
             )}
           </div>
         )}
+        {view === 'chat' && showJump && <ReplyJump className="reply-jump-palm" onJump={(focus) => {
+          setFocusedMessageId(undefined);
+          jumpToLatest(focus);
+        }} />}
         {taskNotices.length > 0 && (
           <div
             className={`task-notice-stack ${view === "chat" ? "" : "without-composer"}`}
