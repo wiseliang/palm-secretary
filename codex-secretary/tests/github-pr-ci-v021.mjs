@@ -86,6 +86,7 @@ try {
     { name: "Web", status: "completed", conclusion: "success" },
     { name: "Android", status: "completed", conclusion: "skipped" },
   ] }).status, "success");
+  assert.equal(aggregateChecks({ check_runs: [{ name: "API", status: "completed", conclusion: "skipped" }] }).status, "unknown");
   assert.equal(aggregateChecks({ check_runs: [
     { name: "Web", status: "completed", conclusion: "success" },
     { name: "Android", status: "completed", conclusion: "failure" },
@@ -109,7 +110,7 @@ try {
   });
   assert.equal(success.github?.pullRequest?.state, "open");
   assert.equal(success.github?.ci?.status, "success");
-  assert.match(success.summary.label, /可以合并/);
+  assert.deepEqual(success.summary, baseResult().summary, "远程检查不能替换本次执行的本地结论");
   assert.deepEqual(success.github?.ci?.checks.map((check) => check.name), ["Web and Server CI", "Android APK CI"]);
 
   clearGithubStatusCache();
@@ -118,7 +119,7 @@ try {
     transport: transportFor({ checks: [{ name: "Web", status: "queued", conclusion: null }] }),
   });
   assert.equal(pending.github?.ci?.status, "pending");
-  assert.match(pending.summary.label, /等待 CI/);
+  assert.deepEqual(pending.summary, baseResult().summary);
 
   clearGithubStatusCache();
   const ciFailed = await enrichDevelopmentResultWithGithub(root, baseResult(), {
@@ -126,7 +127,7 @@ try {
     transport: transportFor({ checks: [{ name: "Web", status: "completed", conclusion: "failure" }] }),
   });
   assert.equal(ciFailed.github?.ci?.status, "failed");
-  assert.match(ciFailed.summary.label, /暂不建议合并/);
+  assert.deepEqual(ciFailed.summary, baseResult().summary);
 
   clearGithubStatusCache();
   const draft = await enrichDevelopmentResultWithGithub(root, baseResult(), {
@@ -134,7 +135,42 @@ try {
     transport: transportFor({ detail: pull({ draft: true }), checks: [{ name: "Web", status: "completed", conclusion: "success" }] }),
   });
   assert.equal(draft.github?.pullRequest?.draft, true);
-  assert.equal(draft.summary.label, "PR 仍为草稿");
+  assert.deepEqual(draft.summary, baseResult().summary);
+
+  clearGithubStatusCache();
+  const moved = await enrichDevelopmentResultWithGithub(root, baseResult(), {
+    remote: "https://github.com/wise/palm",
+    transport: transportFor({ detail: pull({ head: { sha: "different" } }) }),
+  });
+  assert.equal(moved.github?.pullRequestState, "none", "读取 PR 期间更新的 HEAD 不能串到历史任务");
+  assert.equal(moved.github?.ci, undefined);
+
+  clearGithubStatusCache();
+  const nextCommit = await enrichDevelopmentResultWithGithub(root, baseResult(), {
+    remote: "https://github.com/wise/palm",
+    transport: transportFor({ pulls: [pull({ head: { sha: "next" } })] }),
+  });
+  assert.equal(nextCommit.github?.pullRequestState, "none", "同分支的其他提交不能借用其 PR 和 CI");
+
+  clearGithubStatusCache();
+  const localOnly = baseResult();
+  localOnly.git.commitChanged = false;
+  const uncommitted = await enrichDevelopmentResultWithGithub(root, localOnly, {
+    remote: "https://github.com/wise/palm",
+    transport: transportFor(),
+  });
+  assert.equal(uncommitted.github, undefined, "只有工作区改动时不把旧提交的 PR 分配给本轮");
+
+  clearGithubStatusCache();
+  const noCi = await enrichDevelopmentResultWithGithub(root, baseResult(), {
+    remote: "https://github.com/wise/palm",
+    transport: async endpoint => {
+      if (endpoint.includes("/check-runs")) throw new Error("temporarily unavailable");
+      return transportFor()(endpoint);
+    },
+  });
+  assert.equal(noCi.github?.pullRequest?.number, 18, "CI 请求失败时应保留独立读取的 PR");
+  assert.equal(noCi.github?.ci?.status, "unknown");
 
   for (const [state, mergedAt, expected] of [["closed", "2026-08-31T09:00:00Z", "merged"], ["closed", null, "closed"]]) {
     clearGithubStatusCache();

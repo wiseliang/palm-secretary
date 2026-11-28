@@ -2,7 +2,7 @@ function displayItem(item: Record<string, unknown>) {
   if (item.type === 'userMessage' || item.type === 'agentMessage') return item;
   // The history UI displays step labels, commands and paths, not raw tool results.
   // Keep the source records intact for export and reconciliation.
-  return { id: item.id, type: item.type, itemId: item.itemId,
+  return { id: item.id, type: item.type, itemId: item.itemId, status: item.status,
     command: item.command, exitCode: item.exitCode, tool: item.tool,
     server: item.server, query: item.query,
     changes: Array.isArray(item.changes) ? item.changes.map(change => ({ path: change.path })) : undefined };

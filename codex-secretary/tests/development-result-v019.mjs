@@ -70,10 +70,18 @@ try {
   assert.deepEqual(failedCommand?.status, "failed");
   assert.equal(verificationCommand(["/bin/bash", "-lc", "npm run build"], 0)?.status, "passed", "必须识别 Codex 常用 shell 包装命令");
   assert.equal(verificationCommand("echo tests passed", 0), undefined, "普通输出不得伪装成验证");
+  assert.equal(verificationCommand("npm test || true", 0), undefined, "吞掉失败的 shell 命令不应记录为验证通过");
+  assert.equal(verificationCommand("npm run builder", 0), undefined);
+  assert.equal(verificationCommand("node --test", 0)?.status, "passed");
+  assert.equal(verificationCommand("npm test && npm run build:web", 0)?.status, "passed");
 
   const ready = await aggregateDevelopmentResult(repository, before, after, [passedCommand], false);
   assert.equal(ready.summary.status, "ready");
   assert.equal(ready.git.changedFiles, 4);
+  assert.equal(ready.git.commitChanged, false);
+  assert.deepEqual(ready.git.files?.find(file => file.kind === "renamed"), {
+    kind: "renamed", previousPath: "rename-old.ts", path: "rename-new.ts", additions: 0, deletions: 0,
+  });
   const failed = await aggregateDevelopmentResult(repository, before, after, [passedCommand, failedCommand], false);
   assert.equal(failed.summary.status, "failed");
   const unverified = await aggregateDevelopmentResult(repository, before, after, [], false);
@@ -95,6 +103,7 @@ try {
   assert.equal(unavailable.available, false);
   const unknown = await aggregateDevelopmentResult(repository, before, unavailable, [], true);
   assert.equal(unknown.summary.status, "unknown", "Git 读取失败必须安全降级");
+  assert.equal(unknown.git.changedFiles, undefined, "没有基线时不应声称修改了 0 个文件");
 
   const initialRepository = path.join(root, "initial-repository");
   await mkdir(initialRepository);
@@ -111,6 +120,7 @@ try {
   const committed = await readGitSnapshot(repository);
   const committedResult = await aggregateDevelopmentResult(repository, before, committed, [passedCommand], false);
   assert.equal(committed.dirty, false);
+  assert.equal(committedResult.git.commitChanged, true);
   assert.equal(committedResult.git.changedFiles, 4, "任务内提交后仍须显示 before HEAD 到 after HEAD 的真实文件数");
   assert.ok((committedResult.git.additions ?? 0) >= 5, "任务内提交后不能显示 +0 / -0");
   await runGit(repository, "checkout", "--detach");
@@ -143,10 +153,31 @@ try {
   assert.equal(task?.developmentResult?.verification.status, "passed");
   assert.equal(task?.developmentResult?.summary.status, "ready");
 
+  const noGit = await store.createProject("无 Git 的开发任务");
+  const noGitRoot = store.projectWorkdir(noGit.id);
+  await store.rememberThread("thread-files", noGit.id, "编辑文件");
+  await store.rememberTask("turn-files", "thread-files", noGit.id, "编辑文件");
+  await store.recordTaskExecution("thread-files", "turn-files", { type: "fileChange", status: "completed", changes: [
+    { path: path.join(noGitRoot, "app", "app.ts") }, { path: "app/app.ts" }, { path: "outbox/generated.js" }, { path: "../unrelated.ts" },
+  ] });
+  await store.recordTaskExecution("thread-files", "turn-files", { type: "fileChange", status: "failed", changes: [{ path: "failed.ts" }] });
+  const fileTask = await store.finishTask("thread-files", "turn-files", "completed");
+  assert.deepEqual(fileTask?.developmentResult?.recordedFiles, ["app/app.ts"]);
+  assert.equal(fileTask?.developmentResult?.git.deltaComplete, false);
+
+  const legacy = await store.rememberTask("legacy-files", "thread-files", noGit.id, "旧任务");
+  legacy.fileChangeDetected = true;
+  await store.finishTask("thread-files", "legacy-files", "completed");
+  const history = store.developmentTasksForTurns(noGit.id, "thread-files", [{ id: "legacy-files", items: [
+    { type: "fileChange", changes: [{ path: "old.ts" }] },
+    { type: "fileChange", status: "failed", changes: [{ path: "failed.ts" }] },
+  ] }]);
+  assert.deepEqual(history[0]?.developmentResult.recordedFiles, ["old.ts"], "旧任务从本轮历史补回路径");
+
   const page = await readFile(new URL("../app/page.tsx", import.meta.url), "utf8");
   const css = await readFile(new URL("../app/interaction-polish.css", import.meta.url), "utf8");
   assert.match(page, /developmentByTurn\.get\(message\.turnId\)/, "结果卡必须绑定对应 turn");
-  assert.match(page, /onReview=\{\(\) => void openGitReview\(\)\}/, "查看修改必须复用现有 Git Review");
+  assert.match(page, /lastMessageByTurn\.get\(message\.turnId\) === message\.id/, "每轮只展示一次结果卡");
   assert.match(css, /@media \(max-width: 759px\)[\s\S]*\.development-result-card \{[^}]*width: 100%/, "移动端卡片必须限制在可用宽度内");
 } finally {
   await rm(root, { recursive: true, force: true });

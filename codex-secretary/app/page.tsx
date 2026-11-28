@@ -62,6 +62,8 @@ import { TaskResultsCard } from './task-results';
 import { loginReturn } from './login-return';
 import WorkbookSettings from './workbook-settings';
 import { useMobileViewport } from './mobile-viewport';
+import type { DevelopmentResult } from '../server/development-status';
+import type { DevelopmentTask } from '../server/project-store';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -80,6 +82,7 @@ type ChatMessage = {
   sealed?: boolean;
   attachments?: UploadedFile[];
   steps?: ExecutionStep[];
+  developmentTask?: DevelopmentTask;
 };
 type UploadedFile = {
   name: string;
@@ -118,59 +121,6 @@ type ProjectTask = {
   outputPaths: string[];
   errorMessage?: string;
   developmentResult?: DevelopmentResult;
-};
-type DevelopmentResult = {
-  detected: boolean;
-  git: {
-    available: boolean;
-    error?: string;
-    branch?: string;
-    detached?: boolean;
-    dirty?: boolean;
-    changedFiles?: number;
-    additions?: number;
-    deletions?: number;
-    deltaComplete?: boolean;
-    commit?: { sha: string; message: string };
-  };
-  verification: {
-    status: "passed" | "failed" | "unverified";
-    commands: Array<{
-      command: string;
-      status: "passed" | "failed";
-      exitCode: number;
-    }>;
-  };
-  github?: {
-    available: boolean;
-    repository?: string;
-    pullRequestState: "none" | "open" | "merged" | "closed" | "unknown";
-    pullRequest?: {
-      number: number;
-      title: string;
-      state: "open" | "merged" | "closed";
-      draft: boolean;
-      mergeable?: boolean;
-      url: string;
-      headSha: string;
-      baseBranch: string;
-    };
-    ci?: {
-      status: "pending" | "success" | "failed" | "cancelled" | "unknown";
-      checks: Array<{
-        name: string;
-        status: "pending" | "success" | "failed" | "cancelled" | "unknown";
-        url?: string;
-      }>;
-      url?: string;
-    };
-    error?: string;
-    fetchedAt?: string;
-  };
-  summary: {
-    status: "ready" | "unverified" | "failed" | "clean" | "unknown";
-    label: string;
-  };
 };
 type CodexModel = {
   id: string;
@@ -1228,170 +1178,122 @@ function mergeExecutionStep(
       );
 }
 
+const developmentBadges = { ready: "本地验证通过", failed: "需处理", unknown: "待核对", unverified: "待验证" };
+const developmentFileKinds = { added: "新增", deleted: "删除", modified: "修改", renamed: "重命名" };
+const ciLabels = { success: "检查通过", failed: "检查失败", pending: "运行中", cancelled: "已取消", unknown: "尚未确认", skipped: "已跳过" };
+
+function canReadDevelopmentRemote(result: DevelopmentResult) {
+  const { git } = result;
+  return git.available && !git.detached && git.commitChanged !== false && Boolean(git.commit && git.branch);
+}
+
 function DevelopmentResultCard({
-  result,
-  onReview,
-  onRefresh,
-  refreshing,
+  result, onReview, onRefresh, refreshing, refreshError,
 }: {
   result: DevelopmentResult;
   onReview: () => void;
   onRefresh: () => void;
   refreshing: boolean;
+  refreshError?: string;
 }) {
+  const { git, verification, recordedFiles } = result;
   if (!result.detected || result.summary.status === "clean") return null;
-  const verificationLabel =
-    result.verification.status === "passed"
-      ? "验证通过"
-      : result.verification.status === "failed"
-        ? "验证失败"
-        : "尚未验证";
-  const github = result.github;
-  const pull = github?.pullRequest;
-  const ci = github?.ci;
-  const githubVisible = Boolean(github?.repository);
-  const badge = result.summary.status !== "ready"
-    ? result.summary.status === "failed" ? "需处理" : result.summary.status === "unknown" ? "待确认" : "待验证"
-    : pull?.state === "open" && !pull.draft && pull.mergeable !== false && ci?.status === "success"
-      ? "可合并"
-      : pull ? "PR 检查" : "可提交";
-  const pullLabel = !github?.available
-    ? "GitHub 状态暂时无法读取"
-    : !pull
-      ? "当前分支暂无 PR"
-      : pull.state === "merged"
-        ? `#${pull.number} · 已合并`
-        : pull.state === "closed"
-          ? `#${pull.number} · 已关闭`
-          : pull.draft
-            ? `#${pull.number} · 草稿`
-            : `#${pull.number} · 等待合并`;
-  const ciLabel = ci?.status === "success"
-    ? "全部通过 ✓"
-    : ci?.status === "failed"
-      ? "存在失败 ×"
-      : ci?.status === "pending"
-        ? "正在运行…"
-        : ci?.status === "cancelled"
-          ? "已取消"
-          : "状态尚未确认";
-  const cardTone = result.summary.status === "ready" && pull
-    ? pull.state === "closed" || pull.mergeable === false || ci?.status === "failed" || ci?.status === "cancelled"
-      ? "failed"
-      : pull.draft || ci?.status === "pending" || ci?.status === "unknown"
-        ? "unverified"
-        : result.summary.status
-    : result.summary.status;
+  const files = git.files ?? [];
+  const countKnown = git.available && git.deltaComplete !== false && git.changedFiles !== undefined;
+  const remoteEligible = canReadDevelopmentRemote(result);
+  const github = remoteEligible ? result.github : undefined;
+  const pull = github?.pullRequest?.headSha === git.commit?.sha ? github?.pullRequest : undefined;
+  const ci = pull ? github?.ci : undefined;
+  const verificationLabel = verification.status === "passed" ? "已通过" : verification.status === "failed" ? "有失败" : "未记录";
+  const pullLabel = pull
+    ? `#${pull.number} · ${pull.state === "merged" ? "已合并" : pull.state === "closed" ? "已关闭" : pull.draft ? "草稿" : pull.mergeable === false ? "存在冲突" : "待合并"}`
+    : github?.available ? "未找到匹配提交的 PR" : "GitHub 状态暂时无法读取";
+  const summary = result.summary.status === "ready" ? "本次记录的本地验证已通过"
+    : result.summary.status === "unknown" && !git.available && recordedFiles?.length
+      ? "文件列表来自执行记录，供核对"
+      : result.summary.label;
   return (
-    <section
-      className={`development-result-card ${cardTone}`}
-      aria-label="开发结果"
-    >
+    <section className={`development-result-card ${result.summary.status}`} aria-label="开发结果">
       <header>
-        <div>
-          <small>本次执行</small>
-          <strong>开发结果</strong>
-        </div>
-        <span>{badge}</span>
+        <h3>开发结果</h3>
+        <span>{developmentBadges[result.summary.status]}</span>
       </header>
       <div className="development-result-grid">
         <div>
-          <small>代码变更</small>
-          {result.git.available && result.git.deltaComplete !== false ? (
-            <strong>
-              {result.git.changedFiles ?? 0} 个文件 · +{result.git.additions ?? 0} / -
-              {result.git.deletions ?? 0}
-            </strong>
-          ) : result.git.available ? (
-            <strong>本次变更统计暂时不可用</strong>
-          ) : (
-            <strong>Git 状态暂时无法读取</strong>
-          )}
+          <small>本次代码变更</small>
+          <strong>{countKnown
+            ? `${git.changedFiles} 个文件 · +${git.additions ?? 0} / −${git.deletions ?? 0}`
+            : recordedFiles?.length ? "已记录文件操作" : "差异统计暂不可用"}</strong>
         </div>
         <div>
-          <small>验证</small>
-          <strong>
-            {verificationLabel}{" "}
-            {result.verification.status === "passed"
-              ? "✓"
-              : result.verification.status === "failed"
-                ? "×"
-                : "!"}
-          </strong>
+          <small>本地验证</small>
+          <strong>{verificationLabel}</strong>
+          {verification.commands.length > 0 && <span>{verification.commands.length} 条命令</span>}
         </div>
-        <div className="development-git-summary">
-          <small>Git</small>
-          {result.git.available ? (
-            <>
-              <strong>{result.git.detached ? "detached HEAD" : result.git.branch ?? "未知分支"}</strong>
-              <span>
-                {result.git.commit
-                  ? `最新提交 ${result.git.commit.sha.slice(0, 7)} · ${result.git.commit.message || "无提交说明"}`
-                  : "仓库还没有提交"}
-                {result.git.dirty ? " · 有未提交修改" : " · 工作区干净"}
-              </span>
-            </>
-          ) : (
-            <span>{result.git.error ?? "Git 状态暂时无法读取"}</span>
-          )}
-        </div>
-        {githubVisible ? (
-          <>
-            <div className="development-github-summary">
-              <small>PR</small>
-              <strong>{pullLabel}</strong>
-              <span>{pull?.title ?? github?.repository}</span>
-            </div>
-            {pull ? (
-              <div className="development-github-summary">
-                <small>CI</small>
-                <strong>{ciLabel}</strong>
-                <span>
-                  {ci?.checks.length
-                    ? ci.checks.slice(0, 3).map((check) => `${check.name} ${check.status === "success" ? "✓" : check.status === "failed" ? "×" : check.status === "pending" ? "…" : "·"}`).join(" · ")
-                    : "尚未检测到 GitHub Checks"}
-                </span>
-              </div>
-            ) : null}
-          </>
-        ) : null}
+        {git.available && <div className="development-git-summary">
+          <small>任务结束时的 Git</small>
+          <strong>{git.detached ? "分离 HEAD" : git.branch ?? "未知分支"}</strong>
+          <span>
+            {git.commit && <><code>{git.commit.sha.slice(0, 7)}</code> · {git.commit.message || "无提交说明"} · </>}
+            {git.dirty ? "有未提交修改" : "工作区干净"}
+          </span>
+        </div>}
+        {github?.repository && <div className="development-github-summary">
+          <small>提交对应的 PR</small>
+          <strong>{pullLabel}</strong>
+          <span>{pull?.title ?? github.repository}</span>
+        </div>}
+        {pull && <div className="development-github-summary">
+          <small>提交对应的 CI</small>
+          <strong>{ci?.error ?? ciLabels[ci?.status ?? "unknown"]}</strong>
+          {ci?.checks.length ? <span>{ci.checks.slice(0, 3).map(check => `${check.name} · ${ciLabels[check.status]}`).join(" ｜ ")}</span> : null}
+        </div>}
       </div>
-      {result.verification.commands.length ? (
+      {files.length > 0 ? (
+        <details className="development-verification-details">
+          <summary>本次修改的文件</summary>
+          <ul className="development-changed-files">
+            {files.map(file => <li key={file.path}>
+              <span>{developmentFileKinds[file.kind]}</span>
+              <code>{file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}</code>
+              {file.additions !== undefined && file.deletions !== undefined && <small>+{file.additions} / −{file.deletions}</small>}
+            </li>)}
+          </ul>
+          {git.changedFiles !== undefined && git.changedFiles > files.length && <p className="development-unverified-note">仅显示前 {files.length} 个文件，共 {git.changedFiles} 个</p>}
+        </details>
+      ) : recordedFiles?.length ? (
+        <details className="development-verification-details">
+          <summary>执行记录中的文件</summary>
+          <ul className="development-changed-files">{recordedFiles.map(file => <li key={file}><code>{file}</code></li>)}</ul>
+        </details>
+      ) : null}
+      {verification.commands.length > 0 && (
         <details className="development-verification-details">
           <summary>验证命令</summary>
           <div>
-            {result.verification.commands.map((command, index) => (
+            {verification.commands.map((command, index) => (
               <code key={`${command.command}-${index}`}>
-                <b>{command.status === "passed" ? "✓" : "×"}</b>
+                <b aria-label={command.status === "passed" ? "通过" : "失败"}>{command.status === "passed" ? "✓" : "×"}</b>
                 {command.command}
               </code>
             ))}
           </div>
         </details>
-      ) : (
-        <p className="development-unverified-note">本次未检测到测试或构建验证</p>
       )}
+      {refreshError && <p className="development-unverified-note" role="status">{refreshError}</p>}
       <footer>
-        <div>
-          <small>结论</small>
-          <strong>{result.summary.label}</strong>
-        </div>
-        <div className="development-result-actions">
-          {result.git.available && (
-            <button type="button" onClick={onReview}>
-              <GitDiff size={16} />
-              查看修改
-            </button>
-          )}
-          {pull ? <a href={pull.url} target="_blank" rel="noreferrer">查看 PR</a> : null}
-          {ci?.url ? <a href={ci.url} target="_blank" rel="noreferrer">查看 CI</a> : null}
-          {githubVisible ? (
+        <strong>{summary}</strong>
+        {(git.available || pull || (remoteEligible && (!github || github.repository))) && <div className="development-result-actions">
+          {git.available && <button type="button" onClick={onReview}><GitDiff size={16} />当前工作区</button>}
+          {pull && <a href={pull.url} target="_blank" rel="noreferrer">查看 PR</a>}
+          {ci?.url && <a href={ci.url} target="_blank" rel="noreferrer">查看 CI</a>}
+          {remoteEligible && (!github || github.repository) && (
             <button type="button" className="development-refresh" onClick={onRefresh} disabled={refreshing}>
               <ArrowClockwise size={15} />
-              {refreshing ? "刷新中" : "刷新"}
+              {refreshing ? "刷新中" : "刷新远程状态"}
             </button>
-          ) : null}
-        </div>
+          )}
+        </div>}
       </footer>
     </section>
   );
@@ -1413,6 +1315,8 @@ function messagesFromThread(value: unknown): ChatMessage[] {
     root.thread && typeof root.thread === "object" ? root.thread : root
   ) as Record<string, unknown>;
   const turns = Array.isArray(thread.turns) ? thread.turns : [];
+  const developmentTasks = new Map((Array.isArray(root.developmentTasks) ? root.developmentTasks as DevelopmentTask[] : [])
+    .map(task => [task.turnId, task]));
   const result: ChatMessage[] = [];
   for (const [turnIndex, turn] of turns.entries()) {
     const turnId = turn && typeof turn === "object" && typeof (turn as Record<string, unknown>).id === "string"
@@ -1454,15 +1358,12 @@ function messagesFromThread(value: unknown): ChatMessage[] {
       if (type === "agentMessage")
         result.push({ id, itemId, turnId, role: "assistant", text, sealed, pending });
     }
-    if (turnSteps.length) {
-      const assistantIndex = result.findLastIndex(
-        (message, index) => index >= turnStart && message.role === "assistant",
-      );
-      if (assistantIndex >= turnStart)
-        result[assistantIndex] = {
-          ...result[assistantIndex],
-          steps: turnSteps,
-        };
+    const assistantIndex = result.findLastIndex((message, index) => index >= turnStart && message.role === "assistant");
+    const developmentTask = developmentTasks.get(turnId);
+    if (assistantIndex >= turnStart && (turnSteps.length || developmentTask)) {
+      result[assistantIndex] = { ...result[assistantIndex], steps: turnSteps, developmentTask };
+    } else if (developmentTask && result.length > turnStart) {
+      result[result.length - 1].developmentTask = developmentTask;
     }
   }
   return result;
@@ -1502,8 +1403,9 @@ export default function Home() {
   const [projectId, setProjectId] = useState("default");
   const [threads, setThreads] = useState<ProjectThread[]>([]);
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
-  const [developmentStatuses, setDevelopmentStatuses] = useState<Record<string, DevelopmentResult>>({});
-  const [developmentRefreshing, setDevelopmentRefreshing] = useState<Record<string, boolean>>({});
+  const [developmentRemote, setDevelopmentRemote] = useState<Record<string, {
+    github?: DevelopmentResult['github']; refreshing?: boolean; error?: string;
+  }>>({});
   const [files, setFiles] = useState<UploadedFile[]>([]);
   const [recordSearch, setRecordSearch] = useState("");
   const [showArchived, setShowArchived] = useState(false);
@@ -1520,6 +1422,7 @@ export default function Home() {
   const searching = searchText.length >= 2 && !currentSearch;
   const [gitOpen, setGitOpen] = useState(false);
   const [gitStatus, setGitStatus] = useState<GitStatus>();
+  const [gitLoading, setGitLoading] = useState(false);
   const [gitBusy, setGitBusy] = useState(false);
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation>();
@@ -1640,6 +1543,7 @@ export default function Home() {
   const shareDialogBusyRef = useRef(false);
   const projectLoadGenerationRef = useRef(0);
   const developmentRequestedRef = useRef(new Set<string>());
+  const developmentInFlightRef = useRef(new Set<string>());
   const threadLoadGenerationRef = useRef(0);
   const showArchivedRef = useRef(showArchived);
   const [filesProjectId, setFilesProjectId] = useState(projectId);
@@ -1705,11 +1609,22 @@ export default function Home() {
         : activeModel?.defaultReasoningEffort) ?? "";
   const projectRunningTask = tasks.find((task) => task.status === "running" || task.submissionPending);
   const projectBusy = running || Boolean(projectRunningTask);
-  const developmentByTurn = new Map(
-    tasks
-      .filter((task) => task.developmentResult?.detected)
-      .map((task) => [task.turnId, developmentStatuses[task.taskId] ?? task.developmentResult as DevelopmentResult]),
-  );
+  const { developmentByTurn, lastMessageByTurn } = useMemo(() => {
+    const lastMessageByTurn = new Map<string, string>();
+    const developmentByTurn = new Map<string, DevelopmentTask>();
+    for (const message of messages) {
+      if (message.turnId) lastMessageByTurn.set(message.turnId, message.id);
+      const recorded = message.developmentTask;
+      if (recorded?.projectId === projectId) developmentByTurn.set(recorded.turnId, recorded);
+    }
+    for (const task of tasks) {
+      if (task.projectId === projectId && !task.submissionPending && task.developmentResult?.detected &&
+          lastMessageByTurn.has(task.turnId) && !developmentByTurn.has(task.turnId)) {
+        developmentByTurn.set(task.turnId, { ...task, developmentResult: task.developmentResult });
+      }
+    }
+    return { developmentByTurn, lastMessageByTurn };
+  }, [messages, projectId, tasks]);
   const recentOutputs = files
     .filter((file) => file.path.startsWith("outbox/"))
     .slice(0, 3);
@@ -2091,31 +2006,28 @@ export default function Home() {
   );
 
   const loadDevelopmentStatus = useCallback(
-    async (task: ProjectTask, refresh = false) => {
-      if (!task.developmentResult?.detected) return;
+    async (task: DevelopmentTask, refresh = false) => {
+      if (!canReadDevelopmentRemote(task.developmentResult) || projectIdRef.current !== task.projectId) return;
       const requestKey = `${task.projectId}:${task.taskId}`;
-      if (!refresh && developmentRequestedRef.current.has(requestKey)) return;
-      developmentRequestedRef.current.add(requestKey);
-      setDevelopmentRefreshing((current) => ({ ...current, [task.taskId]: true }));
+      if (developmentInFlightRef.current.has(requestKey) || (!refresh && developmentRequestedRef.current.has(requestKey))) return;
+      developmentInFlightRef.current.add(requestKey);
+      setDevelopmentRemote(current => ({ ...current, [task.taskId]: { ...current[task.taskId], refreshing: true, error: undefined } }));
       try {
         const response = await fetch(
           `/api/projects/${encodeURIComponent(task.projectId)}/development-status?taskId=${encodeURIComponent(task.taskId)}${refresh ? "&refresh=1" : ""}`,
         );
-        if (!response.ok) {
-          developmentRequestedRef.current.delete(requestKey);
-          return;
-        }
+        if (!response.ok) throw new Error('开发状态读取失败');
         const body = (await response.json()) as { developmentStatus?: DevelopmentResult };
-        if (body.developmentStatus && projectIdRef.current === task.projectId) {
-          setDevelopmentStatuses((current) => ({
-            ...current,
-            [task.taskId]: body.developmentStatus as DevelopmentResult,
-          }));
-        }
+        if (!body.developmentStatus) throw new Error('开发状态读取失败');
+        if (projectIdRef.current !== task.projectId) return;
+        developmentRequestedRef.current.add(requestKey);
+        setDevelopmentRemote(current => ({ ...current, [task.taskId]: { github: body.developmentStatus?.github } }));
       } catch {
-        developmentRequestedRef.current.delete(requestKey);
+        if (projectIdRef.current === task.projectId) setDevelopmentRemote(current => ({
+          ...current, [task.taskId]: { ...current[task.taskId], refreshing: false, error: '远程状态更新失败，可重试。' },
+        }));
       } finally {
-        setDevelopmentRefreshing((current) => ({ ...current, [task.taskId]: false }));
+        developmentInFlightRef.current.delete(requestKey);
       }
     },
     [],
@@ -2269,8 +2181,7 @@ export default function Home() {
     const timer = window.setTimeout(() => {
       setThreads([]);
       setTasks([]);
-      setDevelopmentStatuses({});
-      setDevelopmentRefreshing({});
+      setDevelopmentRemote({});
       developmentRequestedRef.current.clear();
       setFiles([]);
       setFilesProjectId(projectId);
@@ -2278,6 +2189,7 @@ export default function Home() {
       updateRun(false);
       setGitOpen(false);
       setGitStatus(undefined);
+      setGitLoading(false);
       setGitBusy(false);
       setThreadId(undefined);
       setMessages([]);
@@ -2293,26 +2205,19 @@ export default function Home() {
   }, [authenticated, projectId, loadProjectCore, loadThreads, updateRun]);
 
   useEffect(() => {
-    if (!authenticated || !projectId) return;
-    const visibleTurns = new Set(messages.map((message) => message.turnId).filter(Boolean));
-    tasks
-      .filter((task) => task.developmentResult?.detected && visibleTurns.has(task.turnId))
-      .forEach((task) => void loadDevelopmentStatus(task));
-  }, [authenticated, loadDevelopmentStatus, messages, projectId, tasks]);
+    if (!authenticated || view !== 'chat') return;
+    developmentByTurn.forEach(task => void loadDevelopmentStatus(task));
+  }, [authenticated, developmentByTurn, loadDevelopmentStatus, view]);
 
   useEffect(() => {
-    const pendingIds = Object.entries(developmentStatuses)
-      .filter(([, result]) => result.github?.ci?.status === "pending")
-      .map(([taskId]) => taskId);
-    if (!pendingIds.length) return;
+    if (view !== 'chat') return;
+    const pending = [...developmentByTurn.values()].filter(task => developmentRemote[task.taskId]?.github?.ci?.status === 'pending');
+    if (!pending.length) return;
     const timer = window.setTimeout(() => {
-      for (const taskId of pendingIds) {
-        const task = tasks.find((item) => item.taskId === taskId);
-        if (task) void loadDevelopmentStatus(task, true);
-      }
+      pending.forEach(task => void loadDevelopmentStatus(task, true));
     }, 30_000);
     return () => window.clearTimeout(timer);
-  }, [developmentStatuses, loadDevelopmentStatus, tasks]);
+  }, [developmentByTurn, developmentRemote, loadDevelopmentStatus, view]);
 
   useEffect(() => {
     showArchivedRef.current = showArchived;
@@ -3196,23 +3101,24 @@ export default function Home() {
 
   async function loadGitStatus(open = true) {
     if (open) setGitOpen(true);
-    const response = await fetch(
-      `/api/projects/${encodeURIComponent(projectId)}/git`,
-    );
-    const body = (await response.json()) as GitStatus;
-    setGitStatus(
-      response.ok
-        ? { ...body, projectId }
-        : {
-            projectId,
-            repository: false,
-            changes: [],
-            error: (body as { error?: string }).error ?? "Git 状态读取失败",
-          },
-    );
+    setGitLoading(true);
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/git`);
+      const body = (await response.json()) as GitStatus;
+      if (!response.ok) throw new Error(body.error ?? "Git 状态读取失败");
+      if (projectIdRef.current === projectId) setGitStatus({ ...body, projectId });
+    } catch (error) {
+      if (projectIdRef.current === projectId) setGitStatus({
+        projectId, repository: false, changes: [],
+        error: error instanceof Error ? error.message : "Git 状态读取失败",
+      });
+    } finally {
+      if (projectIdRef.current === projectId) setGitLoading(false);
+    }
   }
 
   async function openGitReview() {
+    changeTaskScope('project');
     setView("history");
     setGitOpen(true);
     await loadGitStatus(false);
@@ -5087,15 +4993,13 @@ export default function Home() {
             {taskSelected && !selectedTaskRecord && <p className="empty-panel" role="status">{focusedResult === undefined ? '正在读取目标任务…' : '无法读取目标任务。'}</p>}
             {gitOpen && (
               <section className="git-review">
-                <div className="git-review-head">
+                <div className="git-review-head" aria-busy={gitLoading}>
                   <div>
                     <strong>
-                      {gitStatus?.repository
-                        ? `分支 ${gitStatus.branch}`
-                        : "代码审核"}
+                      {gitStatus?.repository ? `当前工作区 · ${gitStatus.branch ?? "未知分支"}` : "当前工作区"}
                     </strong>
                     <span>
-                      {gitStatus?.error ??
+                      {gitLoading ? "正在读取 Git 状态…" : gitStatus?.error ??
                         (gitStatus?.repository
                           ? `${gitStatus.changes.length} 个变更文件 · 提交会包含当前项目全部变更`
                           : "当前项目没有 Git 仓库")}
@@ -5106,7 +5010,7 @@ export default function Home() {
                       className="git-commit-primary"
                       disabled={
                         projectBusy ||
-                        gitBusy ||
+                        gitBusy || gitLoading ||
                         projectReadOnly ||
                         !gitStatus?.repository ||
                         !gitStatus.changes.length
@@ -5124,7 +5028,7 @@ export default function Home() {
                     <button
                       disabled={
                         projectBusy ||
-                        gitBusy ||
+                        gitBusy || gitLoading ||
                         projectReadOnly ||
                         !gitStatus?.repository
                       }
@@ -5135,7 +5039,7 @@ export default function Home() {
                     <button
                       disabled={
                         projectBusy ||
-                        gitBusy ||
+                        gitBusy || gitLoading ||
                         projectReadOnly ||
                         !gitStatus?.repository
                       }
@@ -5156,7 +5060,7 @@ export default function Home() {
                       <small>未跟踪文件需手动删除</small>
                     ) : change.worktreeStatus !== " " ? (
                       <button
-                        disabled={projectBusy || gitBusy || projectReadOnly}
+                        disabled={projectBusy || gitBusy || gitLoading || projectReadOnly}
                         onClick={() =>
                           void runGitAction("discard", change.path)
                         }
@@ -5625,33 +5529,33 @@ export default function Home() {
             ) : (
               <section className="chat-list" aria-live="polite">
                 {historyBefore && <button disabled={loadingOlder} onClick={() => void loadOlderHistory()}>{loadingOlder ? "正在读取…" : "加载更早记录"}</button>}
-                {messages.map((message) => (
-                  <div key={message.id}>
-                  <MessageRow message={message} projectId={projectId}
-                    files={files} focused={focusedMessageId === message.id} onNotice={setNotice}
-                    development={
-message.role === "assistant" &&
-                        message.turnId &&
-                        developmentByTurn.get(message.turnId) && (
-                          <DevelopmentResultCard
-                            result={developmentByTurn.get(message.turnId)!}
-                            onReview={() => void openGitReview()}
-                            refreshing={tasks.some(
-                              (task) => task.turnId === message.turnId && developmentRefreshing[task.taskId],
-                            )}
-                            onRefresh={() => {
-                              const task = tasks.find((item) => item.turnId === message.turnId);
-                              if (task) void loadDevelopmentStatus(task, true);
-                            }}
-                          />
-                        )
-                    } />
-                  {message.role === "user" && steerDeliveries.some(entry =>
-                    entry.threadId === threadId && entry.turnId === message.turnId &&
-                    entry.text === message.text && entry.status !== "发送中"
-                  ) && <p className="composer-note" role="status">调整方向 · 已进入对话记录</p>}
-                  </div>
-                ))}
+                {messages.map((message) => {
+                  const task = message.turnId && lastMessageByTurn.get(message.turnId) === message.id
+                    ? developmentByTurn.get(message.turnId)
+                    : undefined;
+                  const remote = task && developmentRemote[task.taskId];
+                  const development = task && (
+                    <DevelopmentResultCard
+                      result={{ ...task.developmentResult, github: remote?.github ?? task.developmentResult.github }}
+                      onReview={() => void openGitReview()}
+                      refreshing={remote?.refreshing ?? false}
+                      refreshError={remote?.error}
+                      onRefresh={() => void loadDevelopmentStatus(task, true)}
+                    />
+                  );
+                  return (
+                    <div key={message.id}>
+                      <MessageRow message={message} projectId={projectId} files={files}
+                        focused={focusedMessageId === message.id} onNotice={setNotice}
+                        development={message.role === "assistant" ? development : undefined} />
+                      {message.role === "user" && development}
+                      {message.role === "user" && steerDeliveries.some(entry =>
+                        entry.threadId === threadId && entry.turnId === message.turnId &&
+                        entry.text === message.text && entry.status !== "发送中"
+                      ) && <p className="composer-note" role="status">调整方向 · 已进入对话记录</p>}
+                    </div>
+                  );
+                })}
                 {steerDeliveries.filter(entry => entry.threadId === threadId &&
                   !messages.some(message =>
                     message.role === "user" && message.turnId === entry.turnId && message.text === entry.text

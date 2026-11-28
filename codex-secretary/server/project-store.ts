@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { ReconciledTurn, SubmissionEvidence } from './task-reconciliation.js';
 import {
   aggregateDevelopmentResult,
-  isDevelopmentPath,
+  developmentFilePaths,
   readGitSnapshot,
   verificationCommand,
   type DevelopmentResult,
@@ -57,8 +57,11 @@ export type ProjectTask = {
   gitBaseline?: GitSnapshot;
   verificationCommands?: VerificationCommand[];
   fileChangeDetected?: boolean;
+  developmentFiles?: string[];
   developmentResult?: DevelopmentResult;
 };
+
+export type DevelopmentTask = Pick<ProjectTask, 'projectId' | 'threadId' | 'turnId' | 'taskId'> & { developmentResult: DevelopmentResult };
 
 type StoreState = { version: 8; projects: Project[]; threads: ProjectThread[]; tasks: ProjectTask[] };
 
@@ -152,10 +155,12 @@ export class ProjectStore {
       task.developmentResult = await aggregateDevelopmentResult(
         this.projectWorkdir(task.projectId), task.gitBaseline, gitAfter,
         task.verificationCommands ?? [], Boolean(task.fileChangeDetected), 'interrupted',
+        task.developmentFiles,
       );
       delete task.gitBaseline;
       delete task.verificationCommands;
       delete task.fileChangeDetected;
+      delete task.developmentFiles;
     }
     if (recovered) await this.persist();
     await this.migrateLegacyFiles();
@@ -333,6 +338,22 @@ export class ProjectStore {
     return task && this.publicTask(task);
   }
 
+  developmentTasksForTurns(projectId: string, threadId: string, turns: unknown[]): DevelopmentTask[] {
+    const cwd = this.projectWorkdir(projectId);
+    const tasks = new Map(this.state.tasks.filter(task => task.projectId === projectId && task.threadId === threadId && task.developmentResult?.detected)
+      .map(task => [task.turnId, task]));
+    return turns.flatMap(value => {
+      if (!value || typeof value !== 'object') return [];
+      const turn = value as { id?: string; items?: unknown[] };
+      const task = turn.id ? tasks.get(turn.id) : undefined;
+      if (!task?.developmentResult) return [];
+      const { taskId, turnId, developmentResult } = task;
+      const recordedFiles = developmentResult.recordedFiles ??
+        (!developmentResult.git.available && Array.isArray(turn.items) ? developmentFilePaths(cwd, turn.items) : undefined);
+      return [{ taskId, turnId, projectId, threadId, developmentResult: { ...developmentResult, recordedFiles } }];
+    });
+  }
+
   tasksNeedingAttention() {
     const projects = new Map(this.state.projects.filter((item) => !item.archivedAt).map((item) => [item.id, item.name]));
     const threads = new Set(this.state.threads.filter((item) => !item.archivedAt).map((item) => item.threadId));
@@ -406,12 +427,9 @@ export class ProjectStore {
     if (!task || task.status !== 'running') return;
     let changed = false;
     if (item.type === 'fileChange') {
-      const developmentFileChanged = Array.isArray(item.changes) && item.changes.some((changeValue) => {
-        if (!changeValue || typeof changeValue !== 'object') return false;
-        const changePath = (changeValue as Record<string, unknown>).path;
-        return typeof changePath === 'string' && isDevelopmentPath(changePath);
-      });
-      if (developmentFileChanged) {
+      const files = developmentFilePaths(this.projectWorkdir(task.projectId), [item], task.developmentFiles);
+      if (files.length > (task.developmentFiles?.length ?? 0)) {
+        task.developmentFiles = files;
         task.fileChangeDetected = true;
         changed = true;
       }
@@ -457,11 +475,13 @@ export class ProjectStore {
       task.verificationCommands ?? [],
       Boolean(task.fileChangeDetected),
       status === 'interrupted' ? 'interrupted' : status === 'failed' ? 'failed' : 'completed',
+      task.developmentFiles,
     );
     delete task.outputBaseline;
     delete task.gitBaseline;
     delete task.verificationCommands;
     delete task.fileChangeDetected;
+    delete task.developmentFiles;
     delete task.submissionEvidence;
     await this.persist();
     return this.publicTask(task);
@@ -489,11 +509,13 @@ export class ProjectStore {
         task.verificationCommands ?? [],
         Boolean(task.fileChangeDetected),
         'interrupted',
+        task.developmentFiles,
       );
       delete task.outputBaseline;
       delete task.gitBaseline;
       delete task.verificationCommands;
       delete task.fileChangeDetected;
+      delete task.developmentFiles;
     }
     if (tasks.length) await this.persist();
     return tasks.length;
@@ -510,6 +532,7 @@ export class ProjectStore {
     delete visible.gitBaseline;
     delete visible.verificationCommands;
     delete visible.fileChangeDetected;
+    delete visible.developmentFiles;
     delete visible.submissionEvidence;
     delete visible.attentionDismissed;
     return { ...visible, attachments: [...task.attachments], outputPaths: [...task.outputPaths] };
@@ -636,6 +659,7 @@ export class ProjectStore {
     delete task.gitBaseline;
     delete task.verificationCommands;
     delete task.fileChangeDetected;
+    delete task.developmentFiles;
     await this.persist();
   }
 

@@ -11,6 +11,7 @@ const MAX_GIT_OUTPUT = 4 * 1024 * 1024;
 const MAX_UNTRACKED_HASH_BYTES = 5 * 1024 * 1024;
 const MAX_BASELINE_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_BASELINE_TOTAL_BYTES = 6 * 1024 * 1024;
+const MAX_RECORDED_FILES = 100;
 
 type BaselineFile = { exists: boolean; contentBase64?: string };
 
@@ -45,8 +46,19 @@ export type VerificationCommand = {
   exitCode: number;
 };
 
+type DevelopmentFile = {
+  path: string;
+  previousPath?: string;
+  kind: 'added' | 'deleted' | 'modified' | 'renamed';
+  additions?: number;
+  deletions?: number;
+};
+
+type DevelopmentDelta = { changedFiles?: number; additions?: number; deletions?: number; files?: DevelopmentFile[]; complete: boolean };
+
 export type DevelopmentResult = {
   detected: boolean;
+  recordedFiles?: string[];
   git: {
     available: boolean;
     error?: string;
@@ -58,6 +70,8 @@ export type DevelopmentResult = {
     deletions?: number;
     deltaComplete?: boolean;
     commit?: { sha: string; message: string };
+    commitChanged?: boolean;
+    files?: DevelopmentFile[];
   };
   verification: {
     status: 'passed' | 'failed' | 'unverified';
@@ -148,7 +162,8 @@ function safeGitPath(cwd: string, relativePath: string): string | undefined {
 }
 
 async function captureBaselineFiles(cwd: string, changes: GitChange[]): Promise<{ files: Record<string, BaselineFile>; incomplete: boolean }> {
-  const paths = new Set(changes.flatMap((change) => [change.path, change.originalPath].filter((value): value is string => Boolean(value))));
+  const paths = new Set(changes.flatMap((change) => [change.path, change.originalPath]
+    .filter((value): value is string => typeof value === 'string' && isDevelopmentPath(value))));
   const files: Record<string, BaselineFile> = {};
   let totalBytes = 0;
   let incomplete = false;
@@ -233,9 +248,10 @@ async function baselineContent(cwd: string, before: GitSnapshot, relativePath: s
   if (before.baselineFiles && Object.hasOwn(before.baselineFiles, relativePath)) {
     const file = before.baselineFiles[relativePath];
     if (!file.exists) return { complete: true };
-    if (!file.contentBase64) return { complete: false };
+    if (file.contentBase64 === undefined) return { complete: false };
     return { content: Buffer.from(file.contentBase64, 'base64'), complete: true };
   }
+  if (before.changes?.some(change => change.path === relativePath || change.originalPath === relativePath)) return { complete: false };
   if (!before.commit?.sha) return { complete: true };
   return { content: await gitBlob(cwd, before.commit.sha, relativePath), complete: true };
 }
@@ -244,27 +260,52 @@ async function currentContent(cwd: string, relativePath: string): Promise<Buffer
   const absolute = safeGitPath(cwd, relativePath);
   if (!absolute) return;
   const details = await stat(absolute).catch(() => undefined);
-  return details?.isFile() ? readFile(absolute) : undefined;
+  if (!details?.isFile()) return;
+  if (details.size > MAX_UNTRACKED_HASH_BYTES) throw new Error('文件过大，无法计算本次代码变更');
+  return readFile(absolute);
 }
 
 async function commitChangedPaths(cwd: string, before: GitSnapshot, after: GitSnapshot): Promise<string[]> {
   if (before.commit?.sha && after.commit?.sha && before.commit.sha !== after.commit.sha) {
-    return (await optionalGit(cwd, ['diff', '--name-only', '-z', before.commit.sha, after.commit.sha]) ?? '').split('\0').filter(Boolean);
+    return (await runGit(cwd, ['diff', '--name-only', '-z', '--no-renames', before.commit.sha, after.commit.sha])).split('\0').filter(Boolean);
   }
   if (!before.commit?.sha && after.commit?.sha) {
-    return (await optionalGit(cwd, ['ls-tree', '-r', '--name-only', '-z', after.commit.sha]) ?? '').split('\0').filter(Boolean);
+    return (await runGit(cwd, ['ls-tree', '-r', '--name-only', '-z', after.commit.sha])).split('\0').filter(Boolean);
   }
   return [];
 }
 
 async function noIndexNumstat(cwd: string, beforeDirectory: string, afterDirectory: string): Promise<string> {
   try {
-    return await runGit(cwd, ['diff', '--no-index', '--numstat', '-M', '--', beforeDirectory, afterDirectory]);
+    return await runGit(cwd, ['diff', '--no-index', '--no-ext-diff', '--numstat', '-z', '-M', '--', beforeDirectory, afterDirectory]);
   } catch (error) {
-    const stdout = (error as { stdout?: unknown }).stdout;
-    if (typeof stdout === 'string') return stdout;
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    if (code === 1 && typeof stdout === 'string') return stdout;
     throw error;
   }
+}
+
+function parseDeltaFiles(numstat: string, beforeDirectory: string, afterDirectory: string): DevelopmentFile[] {
+  const records = numstat.split('\0');
+  const files: DevelopmentFile[] = [];
+  for (let index = 0; index < records.length && records[index]; index += 3) {
+    const [added, deleted] = records[index].split('\t');
+    const previous = records[index + 1];
+    const current = records[index + 2];
+    if (!previous || !current) throw new Error('代码变更记录不完整');
+    const oldPath = previous === '/dev/null' ? undefined : path.relative(beforeDirectory, previous);
+    const newPath = current === '/dev/null' ? undefined : path.relative(afterDirectory, current);
+    const relativePath = newPath ?? oldPath;
+    if (!relativePath) throw new Error('代码变更路径不完整');
+    files.push({
+      path: relativePath,
+      kind: !oldPath ? 'added' : !newPath ? 'deleted' : oldPath === newPath ? 'modified' : 'renamed',
+      previousPath: oldPath !== newPath && newPath ? oldPath : undefined,
+      additions: added === '-' ? undefined : Number(added),
+      deletions: deleted === '-' ? undefined : Number(deleted),
+    });
+  }
+  return files;
 }
 
 const DEVELOPMENT_EXTENSIONS = new Set([
@@ -300,6 +341,7 @@ export function isDevelopmentPath(relativePath: string): boolean {
   const normalized = relativePath.replace(/\\/g, '/').replace(/^\.\//, '');
   if (!normalized || normalized.split('/').some((part) => part === '..')) return false;
   const parts = normalized.split('/');
+  if (parts[0] === 'inbox' || parts[0] === 'outbox') return false;
   const basename = parts.at(-1)?.toLowerCase() ?? '';
   if (DEVELOPMENT_FILES.has(basename)) return true;
   const extension = path.extname(basename).toLowerCase();
@@ -309,7 +351,24 @@ export function isDevelopmentPath(relativePath: string): boolean {
   return DEVELOPMENT_EXTENSIONS.has(extension);
 }
 
-async function developmentDelta(cwd: string, before: GitSnapshot, after: GitSnapshot): Promise<{ changedFiles?: number; additions?: number; deletions?: number; complete: boolean }> {
+export function developmentFilePaths(cwd: string, items: unknown[], previous: string[] = []): string[] {
+  const files = new Set(previous);
+  for (const value of items) {
+    if (!value || typeof value !== 'object') continue;
+    const item = value as Record<string, unknown>;
+    if (item.type !== 'fileChange' || !Array.isArray(item.changes) ||
+        (item.status !== undefined && item.status !== 'completed')) continue;
+    for (const change of item.changes) {
+      if (!change || typeof change.path !== 'string') continue;
+      const relative = path.relative(cwd, path.resolve(cwd, change.path));
+      if (isDevelopmentPath(relative)) files.add(relative);
+      if (files.size >= MAX_RECORDED_FILES) return [...files];
+    }
+  }
+  return [...files];
+}
+
+async function developmentDelta(cwd: string, before: GitSnapshot, after: GitSnapshot): Promise<DevelopmentDelta> {
   if (!before.available || !after.available || before.baselineIncomplete) return { complete: false };
   const candidates = new Set<string>([
     ...(before.changes ?? []).flatMap((change) => [change.path, change.originalPath].filter((value): value is string => Boolean(value))),
@@ -333,9 +392,14 @@ async function developmentDelta(cwd: string, before: GitSnapshot, after: GitSnap
       if (current) { await mkdir(path.dirname(safeAfter), { recursive: true }); await writeFile(safeAfter, current); }
     }
     const numstat = await noIndexNumstat(cwd, beforeDirectory, afterDirectory);
-    const lines = numstat.split('\n').filter(Boolean);
-    const totals = parseNumstat(numstat);
-    return { changedFiles: lines.length, additions: totals.additions, deletions: totals.deletions, complete: true };
+    const files = parseDeltaFiles(numstat, beforeDirectory, afterDirectory);
+    return {
+      changedFiles: files.length,
+      additions: files.reduce((total, file) => total + (file.additions ?? 0), 0),
+      deletions: files.reduce((total, file) => total + (file.deletions ?? 0), 0),
+      files: files.slice(0, MAX_RECORDED_FILES),
+      complete: true,
+    };
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
@@ -347,8 +411,13 @@ export function verificationCommand(commandValue: unknown, exitCodeValue: unknow
     : typeof commandValue === 'string' ? commandValue : '';
   const exitCode = typeof exitCodeValue === 'number' && Number.isInteger(exitCodeValue) ? exitCodeValue : undefined;
   if (!command.trim() || exitCode === undefined) return;
-  const verificationPattern = /(?:^|\s*(?:&&|\|\||;)\s*)(?:(?:(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh|zsh)\s+-[a-z]*c\s+["']?)?(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test(?::[\w-]+)?|build|check|lint)|(?:python(?:3)?\s+-m\s+)?pytest|go\s+test|cargo\s+test|dotnet\s+test|mvn(?:w)?\s+(?:test|verify)|(?:\.\/)?gradlew?\s+(?:test|check)|make\s+(?:test|check)|(?:npx\s+)?tsc(?:\s|$)))/i;
-  if (!verificationPattern.test(command.trim())) return;
+  const shell = command.trim().replace(/^(?:(?:\/usr)?\/bin\/)?(?:bash|sh|zsh)\s+-[a-z]*c\s+/, '');
+  const executable = shell.replace(/^(["'])(.*)\1$/, '$2');
+  // Only accept a single verification command or an AND chain of verification commands.
+  const commands = executable.split(/\s*&&\s*/);
+  if (commands.some(part => /[|;&\n\r`()]|\$|--if-present\b/.test(part))) return;
+  const verificationPattern = /^(?:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|check|lint)(?::[\w-]+)*|(?:python(?:3)?\s+-m\s+)?pytest|python(?:3)?\s+-m\s+unittest|node\s+(?:--test|(?:\.\/)?tests\/[\w./-]+\.(?:mjs|cjs|js))|go\s+test|cargo\s+test|dotnet\s+test|mvn(?:w)?\s+(?:test|verify)|(?:\.\/)?gradlew?\s+(?:test|check)|make\s+(?:test|check)|(?:npx\s+)?tsc)(?=\s|$)/i;
+  if (!commands.every(part => verificationPattern.test(part))) return;
   return { command: command.trim().slice(0, 500), status: exitCode === 0 ? 'passed' : 'failed', exitCode };
 }
 
@@ -359,6 +428,7 @@ export async function aggregateDevelopmentResult(
   commands: VerificationCommand[],
   fileChangeDetected = false,
   taskStatus: 'completed' | 'failed' | 'interrupted' = 'completed',
+  recordedFiles?: string[],
 ): Promise<DevelopmentResult> {
   const gitChanged = Boolean(
     before?.available && after.available && (
@@ -367,7 +437,11 @@ export async function aggregateDevelopmentResult(
       before.commit?.sha !== after.commit?.sha
     ),
   );
-  const delta = gitChanged && before ? await developmentDelta(cwd, before, after) : { changedFiles: 0, additions: 0, deletions: 0, complete: true };
+  const comparable = Boolean(before?.available && after.available);
+  const incomplete = { complete: false };
+  const delta: DevelopmentDelta = gitChanged && before
+    ? await developmentDelta(cwd, before, after).catch(() => incomplete)
+    : comparable ? { changedFiles: 0, additions: 0, deletions: 0, complete: true } : incomplete;
   const detected = gitChanged
     ? delta.complete ? (delta.changedFiles ?? 0) > 0 : true
     : ((!before?.available || !after.available) && fileChangeDetected);
@@ -379,13 +453,14 @@ export async function aggregateDevelopmentResult(
   let summary: DevelopmentResult['summary'];
   if (!detected) summary = { status: 'clean', label: '本次执行没有检测到代码变化' };
   else if (taskStatus === 'interrupted') summary = { status: 'unknown', label: '任务被中断，请确认代码状态后再继续' };
-  else if (taskStatus === 'failed') summary = { status: 'failed', label: '任务执行失败，代码尚未达到可提交状态' };
-  else if (!after.available || !delta.complete) summary = { status: 'unknown', label: '检测到代码修改，但暂时无法完整判断开发状态' };
+  else if (taskStatus === 'failed') summary = { status: 'failed', label: '任务执行失败，请检查执行记录和变更' };
   else if (verificationStatus === 'failed') summary = { status: 'failed', label: '验证失败，需要继续处理' };
-  else if (verificationStatus === 'passed') summary = { status: 'ready', label: '修改已完成并通过验证，可以提交' };
+  else if (!after.available || !delta.complete) summary = { status: 'unknown', label: '本次代码变更暂时无法完整核对' };
+  else if (verificationStatus === 'passed') summary = { status: 'ready', label: '本次记录的本地验证已通过' };
   else summary = { status: 'unverified', label: '代码已有修改，但尚未完成验证' };
   return {
     detected,
+    recordedFiles: detected && recordedFiles?.length ? recordedFiles : undefined,
     git: {
       available: after.available,
       error: after.available ? undefined : (after.error || 'Git 状态暂时无法读取'),
@@ -397,6 +472,8 @@ export async function aggregateDevelopmentResult(
       deletions: delta.deletions,
       deltaComplete: delta.complete,
       commit: after.commit,
+      commitChanged: comparable ? before?.commit?.sha !== after.commit?.sha : undefined,
+      files: delta.files,
     },
     verification: { status: verificationStatus, commands: [...commands] },
     summary,

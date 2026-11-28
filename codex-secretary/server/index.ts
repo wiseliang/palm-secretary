@@ -707,7 +707,13 @@ app.get<{ Params: { id: string }; Querystring: { projectId?: string; before?: st
   const projectId = request.query.projectId ?? 'default';
   projects.assertThreadProject(request.params.id, projectId);
   const key = `${projectId}:${request.params.id}`;
-  const page = (value: unknown) => request.query.recent === '1' || request.query.before ? historyPage(value, request.query.before) : value;
+  const page = (value: unknown) => {
+    if (!value || typeof value !== 'object') return value;
+    const snapshot = request.query.recent === '1' || request.query.before ? historyPage(value, request.query.before) : value as Record<string, unknown>;
+    const thread = (snapshot.thread ?? snapshot) as { turns?: unknown[] };
+    const developmentTasks = projects.developmentTasksForTurns(projectId, request.params.id, Array.isArray(thread.turns) ? thread.turns : []);
+    return { ...snapshot, developmentTasks };
+  };
   const existing = historyReads.get(key);
   if (existing && existing.expiresAt > Date.now()) return page(await existing.promise);
   await bridge.ready();
@@ -821,10 +827,9 @@ app.get<{ Params: { id: string } }>('/api/projects/:id/git', async (request, rep
 app.get<{ Params: { id: string }; Querystring: { taskId?: string; refresh?: string } }>('/api/projects/:id/development-status', async (request, reply) => {
   if (!requireOwner(request, reply)) return;
   try {
-    const tasks = projects.listTasks(request.params.id);
     const task = request.query.taskId
-      ? tasks.find((item) => item.taskId === request.query.taskId)
-      : tasks.find((item) => item.developmentResult);
+      ? projects.taskRecord(request.params.id, request.query.taskId)
+      : projects.listTasks(request.params.id).find((item) => item.developmentResult?.detected);
     if (!task?.developmentResult) return reply.code(404).send({ error: '暂时没有可用的开发结果' });
     const root = await projectGitRoot(request.params.id);
     const developmentStatus = root
