@@ -60,6 +60,7 @@ import { HandoffDialog, type HandoffRecord, type HandoffTab, type ReviewSource }
 import { AttentionList, setTaskLocation, TaskScopeTabs } from './attention';
 import { TaskResultsCard } from './task-results';
 import { loginReturn } from './login-return';
+import WorkbookSettings from './workbook-settings';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1563,6 +1564,7 @@ export default function Home() {
   }, [view]);
   const [cleanupSelection, setCleanupSelection] = useState<'releases' | 'codex' | 'both'>('releases');
   const [runtimeOpen, setRuntimeOpen] = useState(false);
+  const [workbookSettingsOpen, setWorkbookSettingsOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<OpenMenu>();
   const [handoffTab, setHandoffTab] = useState<HandoffTab>();
   const [handoffTask, setHandoffTask] = useState<ReviewSource>();
@@ -4235,6 +4237,7 @@ export default function Home() {
 
   return (
     <main className="app-shell">
+      {workbookSettingsOpen && <WorkbookSettings onClose={() => setWorkbookSettingsOpen(false)} />}
       {handoffTab && <HandoffDialog engine="palm" project={projectId} readOnly={projectReadOnly} initial={handoffTab}
         initialRecord={handoffRecord} reviewTask={handoffTask} onClose={closeHandoff} onUse={openHandoff} />}
       {view === "chat" && threadId && (
@@ -4452,6 +4455,9 @@ export default function Home() {
                 <DotsThree size={22} weight="bold" />
               </button>
               {openMenu === "project-actions" && <div role="menu">
+                <button type="button" onClick={() => { setOpenMenu(undefined); setWorkbookSettingsOpen(true); }}>
+                  <BookOpen size={17} />工作簿联动设置
+                </button>
                 <button onClick={() => { setOpenMenu(undefined); setHandoffTask(undefined); setHandoffTab("inbox"); }}>
                   <ArrowsLeftRight size={17} />项目接替
                 </button>

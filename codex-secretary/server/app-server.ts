@@ -31,10 +31,12 @@ export class CodexBridge extends EventEmitter {
   private async start(): Promise<void> {
     const delay = this.retryAfter - Date.now();
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    const childEnv = { ...process.env };
+    for (const key of ['WORKBOOK_STORAGE_SECRET', 'SESSION_SECRET', 'APP_PASSWORD_HASH']) delete childEnv[key];
     const child = spawn(config.codexBin, [...config.codexArgsPrefix, 'app-server', '--listen', 'stdio://'], {
       cwd: config.workspace,
       env: {
-        ...process.env,
+        ...childEnv,
         HOME: config.codexUserHome,
         CODEX_HOME: config.codexHome,
         HTTP_PROXY: config.proxyUrl,
@@ -86,7 +88,7 @@ export class CodexBridge extends EventEmitter {
     try {
       await this.call('initialize', {
         clientInfo: { name: 'palm_secretary', title: '掌心助理', version: packageVersion },
-        capabilities: {},
+        capabilities: { experimentalApi: true },
       });
       this.notify('initialized', {});
       this.failures = 0;

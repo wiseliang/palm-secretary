@@ -30,6 +30,7 @@ import { createStorageCleanupPlan, executeStorageCleanup } from './storage-clean
 import { historyPage } from './history-page.js';
 import { createDownloadTicket, verifyDownloadTicket, downloadRange } from './download-ticket.js';
 import { ProjectWrites, registerHandoffRoutes } from './handoff-routes.js';
+import { Workbook, registerWorkbook, workbookError, workbookInstructions, workbookTools } from './workbook.js';
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: '127.0.0.1' });
 const bridge = new CodexBridge();
@@ -46,6 +47,8 @@ const pendingTurnRequests = new Map<string, Promise<TurnAcceptance | undefined>>
 const projects = new ProjectStore(config.workspace);
 const projectWrites = new ProjectWrites();
 const sessions = new SessionStore(path.join(config.workspace, '.palm', 'revoked-sessions.json'), config.sessionSecret);
+const workbook = new Workbook(path.join(config.workspace, '.palm', 'workbook'), process.env.WORKBOOK_STORAGE_SECRET || config.sessionSecret);
+const workbookAccess = new Map<string, { authorize: () => boolean; turn?: string }>();
 const socketSessions = new Map<SocketLike, string>();
 const execFileAsync = promisify(execFile);
 const cliVersionChecker = new CliVersionChecker({
@@ -122,6 +125,7 @@ function requireOwner(request: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 registerKnowledgeRoutes(app, config.knowledgeRoot, requireOwner);
+registerWorkbook(app, workbook, (request, reply) => requireOwner(request, reply) ? 'owner' : undefined);
 
 app.addHook('preHandler', async (request, reply) => {
   if (request.method === 'GET' || request.method === 'HEAD' || !authenticated(request) || !originAllowed(request)) return;
@@ -235,6 +239,25 @@ bridge.on('message', async (message: Record<string, unknown>) => {
   const eventTurnId = typeof eventTurn?.id === 'string'
     ? eventTurn.id
     : typeof paramsRecord?.turnId === 'string' ? paramsRecord.turnId : undefined;
+  if (typeof message.id === 'number' && message.method === 'item/tool/call') {
+    const access = threadId ? workbookAccess.get(threadId) : undefined;
+    const tool = paramsRecord?.tool;
+    let output: unknown;
+    let success = false;
+    try {
+      if (!threadId || !access?.authorize() || (access.turn && access.turn !== eventTurnId) ||
+        (tool !== 'search_work_records' && tool !== 'get_work_record_evidence')) {
+        output = { error: '此会话无法调用工作簿工具。' };
+      } else {
+        output = await workbook.execute('owner', threadId, tool, paramsRecord?.arguments);
+        success = access.authorize() && workbookAccess.get(threadId) === access;
+        if (!success) output = { error: '会话授权已结束。' };
+      }
+    } catch (error) { output = workbookError(error); }
+    try { bridge.respond(message.id, { success, contentItems: [{ type: 'inputText', text: JSON.stringify(output) }] }); }
+    catch { /* The app-server may have closed during the query. */ }
+    return;
+  }
   if (threadId && eventTurnId && typeof message.id === 'number' && message.method === 'item/tool/requestUserInput') {
     const questions = inputQuestions.safeParse(paramsRecord?.questions);
     if (!questions.success) { bridge.respond(message.id, { answers: {} }); return; }
@@ -253,6 +276,8 @@ bridge.on('message', async (message: Record<string, unknown>) => {
     }
   }
   if (threadId && ['turn/completed', 'turn/failed', 'turn/interrupted'].includes(String(message.method))) {
+    const access = workbookAccess.get(threadId);
+    if (access && (!access.turn || !eventTurnId || access.turn === eventTurnId)) workbookAccess.delete(threadId);
     let changed = false;
     for (const [id, prompt] of pendingInput) {
       if (prompt.threadId === threadId && (!eventTurnId || prompt.turnId === eventTurnId)) {
@@ -332,6 +357,7 @@ bridge.on('offline', (details) => {
   const interruptedTaskIds = projects.runningTaskIds();
   loadedThreads.clear();
   loadedThreadModes.clear();
+  workbookAccess.clear();
   modelCache = undefined;
   pendingTurnRequests.clear();
   broadcast({ type: 'codex.offline', payload: { ...details, interrupted: interruptedTaskIds.length, reconciling: true } });
@@ -1230,13 +1256,13 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
       const project = projects.getProject(message.projectId);
       const developerInstructions = storageMaintenance
         ? `${outputInstructions(message.projectId)}\n\n【存储维护模式】当前请求是服务器磁盘自救任务。只允许检查磁盘占用、识别可安全回收的缓存/临时文件/旧发布版本，并恢复因磁盘不足受影响的掌心助理服务；拒绝与存储维护无关的工作。涉及删除前必须先核对目标不是 current、不是运行中 release、不是用户项目或业务数据；只删除已精确确认的目标，不使用宽泛通配符。不要修改 SSH、防火墙、数据库、用户或权限。完成后复查根分区可用空间和掌心助理服务状态。`
-        : outputInstructions(message.projectId);
+        : `${outputInstructions(message.projectId)}\n\n${workbookInstructions}`;
       if (project.archivedAt) throw new Error('项目已归档，请先恢复后再执行任务');
       const selectedModel = await executionModel(project);
       if (!threadId) {
         const started = await bridge.call('thread/start', {
           cwd: projectRoot, model: selectedModel.model, config: selectedModel.effort ? { model_reasoning_effort: selectedModel.effort } : undefined,
-          developerInstructions,
+          developerInstructions, dynamicTools: storageMaintenance ? undefined : workbookTools,
           approvalPolicy: 'never', sandbox: 'danger-full-access', serviceName: 'palm_secretary',
         }) as { thread?: { id?: string } };
         threadId = started.thread?.id;
@@ -1275,6 +1301,8 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
       // Write intent before invoking Codex: a timeout must never erase the dedupe key.
       await projects.rememberTask(`pending:${requestId}`, threadId, message.projectId, requestTitle, message.attachments ?? [], outputBaseline, requestId, gitBaseline, evidence);
       if (!authenticated(request)) throw new Error('登录已失效，请重新登录后核对待提交记录');
+      const access = storageMaintenance ? undefined : { authorize: () => authenticated(request), turn: undefined as string | undefined };
+      if (access) workbookAccess.set(threadId, access);
       const turn = await bridge.call('turn/start', {
         threadId,
         input,
@@ -1285,6 +1313,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
         sandboxPolicy: { type: 'dangerFullAccess' },
       }) as { turn?: { id?: string } };
       if (!turn.turn?.id) throw new Error('请求已登记，但未取得执行编号，请核对任务记录');
+      if (access) access.turn = turn.turn.id;
       await projects.bindTaskTurn(threadId, requestId, turn.turn.id);
       const accepted: TurnAcceptance = { threadId, payload: turn, clientRequestId: requestId };
       settlePending(accepted);
