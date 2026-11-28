@@ -15,6 +15,8 @@ import { useWorkspace } from './use-workspace';
 import { ExportLink, ModelsPanel, SearchPanel, TasksPanel, UsagePanel, statusText } from './management';
 import { HandoffPanel, type HandoffRecord, type HandoffTab, type ReviewSource } from '../handoff';
 import { AttentionList, setTaskLocation, TaskScopeTabs } from '../attention';
+import { antigravityLoginHref } from '../login-return';
+import { composerKey, emptyDraft, useComposerDrafts } from './composer-drafts';
 
 const suggestions = [
   { label: '整理资料', requiresFiles: true, text: '请总结我勾选的附件，把主要内容整理成一份 Markdown 摘要并保存到 outbox。' },
@@ -23,7 +25,6 @@ const suggestions = [
 
 type Panel = 'projects' | 'files' | 'account' | 'project' | 'chat' | 'tools' | 'tasks' | 'search' | 'models' | 'usage' | 'handoffs' | 'rename-project' | 'rename-chat';
 type Notice = { text: string; error?: boolean };
-const emptyNames: string[] = [];
 const recoveryLinks: Partial<Record<FailureCode, { panel: Panel; label: string }>> = {
   authorization: { panel: 'account', label: '检查 Google 账号' },
   region: { panel: 'account', label: '打开对话测试' },
@@ -178,9 +179,7 @@ export default function Workspace() {
   const [pending, setPending] = useState<string | null>(null);
   const inFlight = useRef(false);
   const [filesTab, setFilesTab] = useState<'inbox' | 'outbox'>('inbox');
-  const [picks, setPicks] = useState<Record<string, string[]>>({});
-  const [retryPicks, setRetryPicks] = useState<Record<string, string[]>>({});
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const { drafts, updateDraft } = useComposerDrafts();
   const [loginLink, setLoginLink] = useState<LoginLink | null>(null);
   const [lastTest, setLastTest] = useState<{ scope: string; result: ConversationTest }>();
   const [uploadProgress, setUploadProgress] = useState<UploadProgress>();
@@ -190,12 +189,12 @@ export default function Workspace() {
   const timeline = useRef<HTMLDivElement>(null);
   const panelTrigger = useRef<HTMLElement | null>(null);
   const followTail = useRef(true);
-  const sendId = useRef<{ signature: string; id: string } | null>(null);
   const projectId = data?.projectId ?? null;
   const chatId = data?.chatId ?? null;
+  const draftKey = projectId ? composerKey(projectId, chatId) : undefined;
+  const currentDraft = draftKey ? drafts[draftKey] ?? emptyDraft : emptyDraft;
   const activeProject = data?.projects.find((item) => item.id === projectId);
-  const retrySelection = chatId ? retryPicks[chatId] : undefined;
-  const selected = retrySelection ?? (projectId ? picks[projectId] ?? emptyNames : emptyNames);
+  const selected = currentDraft.files;
   const availableNames = new Set(data?.inbox.map((item) => item.name));
   const missing = selected.filter((name) => !availableNames.has(name));
   const testScope = JSON.stringify([projectId, activeProject?.model]);
@@ -203,7 +202,7 @@ export default function Workspace() {
   const archived = Boolean(activeProject?.archived || activeChat?.archived);
   const focusedTurn = data?.focusedTurn;
   const ready = data?.engine === 'ready';
-  const draft = chatId ? drafts[chatId] ?? '' : '';
+  const draft = currentDraft.text;
   const currentJob = data?.active?.chat === chatId ? data?.active : null;
 
   useEffect(() => {
@@ -295,13 +294,13 @@ export default function Workspace() {
   async function openHandoff(record: HandoffRecord, prompt: string) {
     const chat = record.chat;
     if (!chat) throw new Error('接替对话还未创建，请刷新接替记录');
-    setDrafts((previous) => ({ ...previous, [chat]: previous[chat] || prompt }));
+    updateDraft(composerKey(record.target.id, chat), (previous) => previous.text ? previous : { text: prompt, files: previous.files });
     closePanel();
     await refresh({ projectId: record.target.id, chatId: chat });
   }
 
   function setDraft(value: string) {
-    if (chatId) setDrafts((previous) => ({ ...previous, [chatId]: value }));
+    if (draftKey && chatId) updateDraft(draftKey, (previous) => previous.text === value ? previous : { text: value, files: previous.files });
   }
 
   function chooseProject(id: string) {
@@ -319,11 +318,11 @@ export default function Workspace() {
   }
 
   function updatePicks(update: (current: string[]) => string[]) {
-    if (chatId && retrySelection) {
-      setRetryPicks((previous) => ({ ...previous, [chatId]: update(previous[chatId] ?? emptyNames) }));
-    } else if (projectId) {
-      setPicks((previous) => ({ ...previous, [projectId]: update(previous[projectId] ?? emptyNames) }));
-    }
+    if (draftKey) updateDraft(draftKey, (previous) => {
+      const files = update(previous.files);
+      return files.length === previous.files.length && files.every((name, index) => name === previous.files[index])
+        ? previous : { text: previous.text, files };
+    });
   }
 
   function addFiles(files: File[], resumeId?: string) {
@@ -369,6 +368,12 @@ export default function Workspace() {
         await refresh({ projectId: result.id, chatId: null });
       } else if (projectId) {
         const result = await post<{ id: string }>('chats', { project: projectId, title: name });
+        if (!chatId && draftKey && selected.length) {
+          updateDraft(composerKey(projectId, result.id), (previous) => ({
+            text: previous.text, files: [...new Set([...previous.files, ...selected])],
+          }));
+          updateDraft(draftKey, (previous) => ({ text: previous.text, files: previous.files.filter((file) => !selected.includes(file)) }));
+        }
         await refresh({ projectId, chatId: result.id });
       }
       setPanel(null);
@@ -389,43 +394,34 @@ export default function Workspace() {
   async function removeFile(kind: 'inbox' | 'outbox', name: string) {
     if (!projectId || !isCurrent(projectId, chatId)) return;
     await post('files/delete', { project: projectId, kind, name });
-    if (kind === 'inbox') setPicks((previous) => ({
-      ...previous, [projectId]: (previous[projectId] ?? []).filter((item) => item !== name),
-    }));
+    if (kind === 'inbox') updatePicks((files) => files.filter((item) => item !== name));
     await refresh();
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!chatId || !draft.trim() || !ready || archived || focusedTurn || missing.length || !isCurrent(projectId, chatId)) return;
-    const signature = JSON.stringify([chatId, draft, selected]);
-    if (sendId.current?.signature !== signature) {
-      sendId.current = { signature, id: crypto.randomUUID().replaceAll('-', '') };
-    }
-    const requestId = sendId.current.id;
+    if (!chatId || !draftKey || !draft.trim() || !ready || archived || focusedTurn || missing.length || !isCurrent(projectId, chatId)) return;
     void run('send', async () => {
-      await post('turns', { chat: chatId, text: draft, attachments: selected, requestId });
-      sendId.current = null;
-      setDrafts((previous) => ({ ...previous, [chatId]: previous[chatId] === draft ? '' : previous[chatId] }));
-      if (retrySelection) setRetryPicks((previous) => {
-        if (previous[chatId] !== retrySelection) return previous;
-        const updated = { ...previous };
-        delete updated[chatId];
-        return updated;
-      });
+      const requestId = currentDraft.requestId ?? crypto.randomUUID().replaceAll('-', '');
+      updateDraft(draftKey, (previous) => previous === currentDraft ? { ...previous, requestId } : previous);
+      const confirmation = await post<{ id: string }>('turns', { chat: chatId, text: draft, attachments: selected, requestId });
+      if (confirmation?.id !== requestId) throw new Error('尚未收到发送确认，可再试一次。');
+      updateDraft(draftKey, (previous) => previous.requestId === requestId ? emptyDraft : previous);
       followTail.current = true;
       await refresh();
     });
   }
 
   function retry(turn: Turn) {
-    if (!chatId || !isCurrent(projectId, chatId) || turn.needs_review || pending) return;
+    if (!chatId || !draftKey || !isCurrent(projectId, chatId) || turn.needs_review || pending) return;
     if (draft.trim() && draft !== turn.prompt) {
       setNotice({ text: '请先保存、发送或清空当前输入框的草稿，再恢复这条任务。', error: true });
       return;
     }
-    setDraft(turn.prompt);
-    setRetryPicks((previous) => ({ ...previous, [chatId]: [...new Set(turn.attachments ?? emptyNames)] }));
+    const files = [...new Set(turn.attachments ?? [])];
+    updateDraft(draftKey, (previous) =>
+      previous.text === turn.prompt && previous.files.length === files.length &&
+      previous.files.every((name, index) => name === files[index]) ? previous : { text: turn.prompt, files });
     setNotice({ text: '原任务已填入，确认内容和附件后发送。' });
     if (focusedTurn) void refresh({ projectId, chatId });
     else composer.current?.focus();
@@ -482,7 +478,7 @@ export default function Workspace() {
           {signedOut ? <EmptyConversation title="登录掌心助理" text="使用已有的掌心助理账号进入 Antigravity。" /> :
             fault ? <EmptyConversation title="暂时无法连接" text={fault.message} action="重试" onAction={() => void refresh()} /> :
             <p className="ag-loading" role="status">正在打开工作区…</p>}
-          {signedOut && <Link className="ag-button ag-primary" href="/?returnTo=%2Fantigravity">前往掌心助理登录</Link>}
+          {signedOut && <Link className="ag-button ag-primary" href={antigravityLoginHref(window.location)}>前往掌心助理登录</Link>}
         </main>
       ) : (
         <div className="ag-layout">

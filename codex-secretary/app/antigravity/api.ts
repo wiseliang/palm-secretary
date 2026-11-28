@@ -146,8 +146,8 @@ export function downloadHref(project: string, name: string) {
 }
 
 
-export function get<T>(route: string, params?: Record<string, string>) {
-  return request<T>(params ? route + '?' + new URLSearchParams(params) : route);
+export function get<T>(route: string, params?: Record<string, string>, signal?: AbortSignal) {
+  return request<T>(params ? route + '?' + new URLSearchParams(params) : route, { signal });
 }
 
 export type Task = {

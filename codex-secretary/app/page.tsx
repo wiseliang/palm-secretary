@@ -59,6 +59,7 @@ import KnowledgeReferenceCard from './knowledge-reference-card';
 import { HandoffDialog, type HandoffRecord, type HandoffTab, type ReviewSource } from './handoff';
 import { AttentionList, setTaskLocation, TaskScopeTabs } from './attention';
 import { TaskResultsCard } from './task-results';
+import { loginReturn } from './login-return';
 const Knowledge = dynamic(() => import("./knowledge"), { loading: () => <p role="status" style={{ padding: 24 }}>正在打开知识库…</p> });
 
 type ExecutionStep = {
@@ -1465,6 +1466,10 @@ function messagesFromThread(value: unknown): ChatMessage[] {
   return result;
 }
 
+function readLoginTarget() {
+  return loginReturn(new URLSearchParams(window.location.search).get('returnTo'), window.location.origin);
+}
+
 export default function Home() {
   const [booting, setBooting] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
@@ -1501,8 +1506,15 @@ export default function Home() {
   const [showArchived, setShowArchived] = useState(false);
   const [showArchivedProjects, setShowArchivedProjects] = useState(false);
   const [searchAllProjects, setSearchAllProjects] = useState(false);
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [searchRevision, setSearchRevision] = useState(0);
+  const [searchResponse, setSearchResponse] = useState<{
+    request: string; results?: SearchResult[]; error?: string;
+  }>();
+  const searchText = recordSearch.trim();
+  const searchRequest = JSON.stringify([searchText, projectId, searchAllProjects, searchRevision]);
+  const currentSearch = searchResponse?.request === searchRequest ? searchResponse : undefined;
+  const searchResults = currentSearch?.results ?? [];
+  const searching = searchText.length >= 2 && !currentSearch;
   const [gitOpen, setGitOpen] = useState(false);
   const [gitStatus, setGitStatus] = useState<GitStatus>();
   const [gitBusy, setGitBusy] = useState(false);
@@ -1802,30 +1814,28 @@ export default function Home() {
   }, [attachments, authenticated, projectId]);
 
   useEffect(() => {
-    const query = recordSearch.trim();
-    if (query.length < 2) return;
+    if (!authenticated || view !== 'history' || searchText.length < 2) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
-      setSearching(true);
-      const params = new URLSearchParams({ q: query, projectId });
+      const params = new URLSearchParams({ q: searchText, projectId });
       if (searchAllProjects) params.set("all", "1");
       try {
         const response = await fetch(`/api/search?${params}`, {
           signal: controller.signal,
         });
-        if (response.ok)
-          setSearchResults(
-            ((await response.json()) as { results: SearchResult[] }).results,
-          );
-      } finally {
-        if (!controller.signal.aborted) setSearching(false);
+        if (!response.ok) throw new Error('搜索请求失败');
+        const value = await response.json() as { results?: SearchResult[] };
+        if (!Array.isArray(value.results)) throw new Error('搜索响应无效');
+        if (!controller.signal.aborted) setSearchResponse({ request: searchRequest, results: value.results });
+      } catch {
+        if (!controller.signal.aborted) setSearchResponse({ request: searchRequest, error: '搜索暂时不可用，请重试。' });
       }
     }, 320);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [projectId, recordSearch, searchAllProjects]);
+  }, [authenticated, view, projectId, searchText, searchAllProjects, searchRequest]);
   useEffect(() => {
     if (view !== "chat" || !focusedMessageId || focusedOnceRef.current === focusedMessageId) return;
     focusedOnceRef.current = focusedMessageId;
@@ -2219,9 +2229,11 @@ export default function Home() {
   useEffect(() => {
     fetch("/api/session")
       .then((response) => response.json())
-      .then((data: { authenticated?: boolean }) =>
-        setAuthenticated(Boolean(data.authenticated)),
-      )
+      .then((data: { authenticated?: boolean }) => {
+        const target = data.authenticated ? readLoginTarget() : undefined;
+        if (target) window.location.replace(target);
+        else setAuthenticated(Boolean(data.authenticated));
+      })
       .catch(() => setNotice("暂时无法连接服务器"))
       .finally(() => setBooting(false));
     if ("serviceWorker" in navigator)
@@ -2947,8 +2959,9 @@ export default function Home() {
     }
     setPassword("");
     setNotice("");
-    if (new URLSearchParams(window.location.search).get("returnTo") === "/antigravity") {
-      window.location.assign("/antigravity");
+    const target = readLoginTarget();
+    if (target) {
+      window.location.replace(target);
       return;
     }
     setAuthenticated(true);
@@ -5167,13 +5180,19 @@ export default function Home() {
             <div className="panel-search">
               <input
                 value={recordSearch}
-                onChange={(event) => setRecordSearch(event.target.value)}
+                onChange={(event) => {
+                  if (event.target.value.trim() !== searchText) setSearchRevision((value) => value + 1);
+                  setRecordSearch(event.target.value);
+                }}
                 placeholder="搜索任务、助手回复、执行记录和文本附件"
                 aria-label="全文搜索"
               />
               <button
                 className={searchAllProjects ? "active" : ""}
-                onClick={() => setSearchAllProjects((value) => !value)}
+                onClick={() => {
+                  setSearchRevision((value) => value + 1);
+                  setSearchAllProjects((value) => !value);
+                }}
               >
                 {searchAllProjects ? "全部项目" : "当前项目"}
               </button>
@@ -5186,14 +5205,15 @@ export default function Home() {
               {recordSearch.trim().length === 1 ? (
                 <span>至少输入 2 个字</span>
               ) : recordSearch.trim().length >= 2 ? (
-                <span>
-                  {searching ? "检索中…" : `${searchResults.length} 条结果`}
-                </span>
+                <span role="status">{searching ? "检索中…" : currentSearch?.error ? "搜索失败" : `${searchResults.length} 条结果`}</span>
               ) : null}
             </div>
             {recordSearch.trim().length >= 2 && (
-              <section className="global-search-results">
-                {searchResults.length
+              <section className="global-search-results" aria-busy={searching}>
+                {currentSearch?.error ? <div className="empty-panel search-error" role="alert">
+                  <p>{currentSearch.error}</p>
+                  <button type="button" className="attention-button" onClick={() => setSearchRevision((value) => value + 1)}>重试搜索</button>
+                </div> : searchResults.length
                   ? searchResults.map((result, index) => (
                       <button
                         key={`${result.kind}-${result.projectId}-${result.threadId ?? result.path}-${index}`}

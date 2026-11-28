@@ -1,9 +1,9 @@
 'use client';
 
 import { ArrowClockwise, ArrowRight, DownloadSimple, MagnifyingGlass } from '@phosphor-icons/react';
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  canPreview, downloadHref, get, post, previewHref, type Catalog, type Match, type QuotaWindow, type Task, type TurnStatus, type Usage,
+  canPreview, downloadHref, get, post, previewHref, WorkspaceError, type Catalog, type Match, type QuotaWindow, type Task, type TurnStatus, type Usage,
 } from './api';
 import { TaskResultsCard } from '../task-results';
 
@@ -143,29 +143,50 @@ export function SearchPanel({ projectId, onOpen }: {
   const [matches, setMatches] = useState<Match[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const value = String(new FormData(event.currentTarget).get('query') ?? '').trim();
+  const [query, setQuery] = useState('');
+  const activeSearch = useRef<AbortController | null>(null);
+  useEffect(() => () => activeSearch.current?.abort(), []);
+
+  async function search() {
+    const value = query.trim();
     if (!value || busy) return;
+    activeSearch.current?.abort();
+    const controller = new AbortController();
+    activeSearch.current = controller;
+    setMatches(null);
     setBusy(true);
     setError('');
     try {
-      setMatches((await get<{ results: Match[] }>('search', { project: projectId, q: value })).results);
+      const result = await get<{ results: Match[] }>('search', { project: projectId, q: value }, controller.signal);
+      if (!Array.isArray(result?.results)) throw new Error('搜索响应无效');
+      if (!controller.signal.aborted) setMatches(result.results);
     } catch (problem) {
-      setError(errorText(problem));
+      if (!controller.signal.aborted) {
+        setError(problem instanceof WorkspaceError ? problem.message : '搜索暂时不可用，请重试。');
+      }
     } finally {
-      setBusy(false);
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
   return (
     <div className="ag-management">
-      <form className="ag-search-form" onSubmit={(event) => void submit(event)}>
-        <input className="ag-input" type="search" name="query" aria-label="搜索本项目" placeholder="搜索标题或消息内容" maxLength={100} required />
-        <button type="submit" className="ag-button ag-primary" disabled={busy}><MagnifyingGlass size={18} />{busy ? '正在搜索…' : '搜索'}</button>
+      <form className="ag-search-form" onSubmit={(event) => { event.preventDefault(); void search(); }}>
+        <input className="ag-input" type="search" name="query" aria-label="搜索本项目" placeholder="搜索标题或消息内容" maxLength={100} required
+          value={query} onChange={(event) => {
+            if (event.currentTarget.value.trim() !== query.trim()) {
+              activeSearch.current?.abort();
+              setMatches(null);
+              setError('');
+              setBusy(false);
+            }
+            setQuery(event.currentTarget.value);
+          }} />
+        <button type="submit" className="ag-button ag-primary" disabled={busy || !query.trim()}><MagnifyingGlass size={18} />{busy ? '正在搜索…' : '搜索'}</button>
       </form>
       <Message error={error} />
+      {error && <button type="button" className="ag-button" onClick={() => void search()}>重试搜索</button>}
       {matches?.length === 0 && <p className="ag-muted">没找到匹配内容。试试其他关键词。</p>}
-      <ul className="ag-management-list">
+      <ul className="ag-management-list" aria-busy={busy}>
         {matches?.map((item) => (
           <li key={item.turn_id ?? item.chat_id}>
             <button type="button" className="ag-search-result" onClick={() => onOpen(item.chat_id, item.turn_id)}>
