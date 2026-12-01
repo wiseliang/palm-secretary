@@ -9,8 +9,9 @@ import subprocess
 import sys
 import time
 from urllib.parse import urlsplit
+from cli_update import BASE, binary
 
-AGY = "/opt/palm-antigravity/bin/agy"
+AGY = str(binary())
 
 
 def send(message):
@@ -90,17 +91,21 @@ def google_login():
 
 def main():
     hello = json.loads(sys.stdin.buffer.readline(256))
-    if hello.get("mode") == "acp":
+    if hello.get("mode") in ("acp", "cli-candidate"):
         cwd = hello.get("cwd")
         if isinstance(cwd, str) and re.fullmatch(r"/var/lib/palm-antigravity-workspaces/[0-9a-f]{32}/repository", cwd):
             os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=cwd)
-        args = [AGY, "acp", "--disable-telemetry", "--include-default-customizations=false"]
-        if os.environ.get("PALM_AGY_FULL_ACCESS") == "1":
+        candidate = hello["mode"] == "cli-candidate"
+        executable = str(BASE / "candidate") if candidate else AGY
+        args = [executable, "acp", "--disable-telemetry", "--include-default-customizations=false"]
+        if hello["mode"] == "acp" and os.environ.get("PALM_AGY_FULL_ACCESS") == "1":
             args.extend(["--sandbox=false", "--dangerously-skip-permissions"])
         else:
             args.append("--sandbox")
-        send({"ok": True})
-        os.execv(AGY, args)
+        version = (subprocess.check_output([executable, "--version"], text=True, timeout=5).strip()
+                   if candidate else None)
+        send({"ok": True, "version": version})
+        os.execv(executable, args)
     if hello.get("mode") == "login":
         google_login()
     if hello.get("mode") == "usage":

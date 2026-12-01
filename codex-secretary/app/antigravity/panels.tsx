@@ -5,7 +5,8 @@ import {
   FolderOpen, Paperclip, Plus, X,
 } from '@phosphor-icons/react';
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { MAX_UPLOAD_BYTES, canPreview, downloadHref, previewHref, type ConversationTest, type Engine, type FileItem, type PendingUpload, type Snapshot, type UploadProgress } from './api';
+import { MAX_UPLOAD_BYTES, canPreview, downloadHref, getCliVersion, post, previewHref, type CliJob, type CliVersion,
+  type ConversationTest, type Engine, type FileItem, type PendingUpload, type Snapshot, type UploadProgress } from './api';
 
 export function Dialog({ title, wide, onClose, children }: {
   title: string; wide?: boolean; onClose: () => void; children: ReactNode;
@@ -82,6 +83,86 @@ function readableSize(size: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KiB`;
   return `${(size / 1024 ** 2).toFixed(1)} MiB`;
+}
+
+function CliUpdatePanel({ disabled }: { disabled: boolean }) {
+  const [version, setVersion] = useState<CliVersion>();
+  const [pending, setPending] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState('');
+  const updating = version?.job.state === 'running';
+
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      try {
+        const result = await getCliVersion(false, abort.signal);
+        if (abort.signal.aborted) return;
+        setVersion(result);
+        setError('');
+        if (result.job.state !== 'running') return;
+      } catch (failure) {
+        if (abort.signal.aborted) return;
+        setError(failure instanceof Error ? failure.message : '暂时无法读取 CLI 更新状态。');
+        if (!updating) return;
+      }
+      timer = setTimeout(() => void check(), 2500);
+    }
+    timer = setTimeout(() => void check(), updating ? 1500 : 0);
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [updating]);
+
+  async function refresh() {
+    setPending(true);
+    setError('');
+    setConfirm(false);
+    try {
+      setVersion(await getCliVersion(true));
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '暂时无法检查 CLI 更新。');
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function update() {
+    if (!version?.latestVersion) return;
+    setPending(true);
+    setError('');
+    try {
+      const job = await post<CliJob>('cli/update', { version: version.latestVersion });
+      setVersion({ ...version, job });
+      setConfirm(false);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '暂时无法启动 CLI 更新。');
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <section className="ag-conversation-test" aria-label="Antigravity CLI 更新">
+    <h3>Antigravity CLI</h3>
+    <p className="ag-muted">
+      {version?.installedVersion ? `当前版本 ${version.installedVersion}` : error || version?.error ? '当前版本暂不可用' : '正在读取当前版本'}
+      {version?.latestVersion && <>　官方版本 {version.latestVersion}</>}
+    </p>
+    {version?.job.state === 'running' && <p role="status">正在下载并验证更新，完成后即可继续发任务。</p>}
+    {(error || version?.error || version?.job.message) && <p role="status">{error || version?.error || version?.job.message}</p>}
+    {version && !version.enabled && <p className="ag-muted">此部署尚未启用网页更新。</p>}
+    {confirm && <p>更新到 {version?.latestVersion}？验证通过后，新任务将使用新版本。</p>}
+    <div className="ag-panel-actions">
+      {!confirm ? <>
+        <button type="button" className="ag-button" onClick={() => void refresh()} disabled={pending || updating || (!version && !error)}><ArrowClockwise size={18} />检查更新</button>
+        {version?.enabled && version.updateAvailable && <button type="button" className="ag-button ag-primary"
+          onClick={() => setConfirm(true)} disabled={disabled || pending || updating}>更新 CLI</button>}
+      </> : <>
+        <button type="button" className="ag-button" onClick={() => setConfirm(false)} disabled={pending}>取消</button>
+        <button type="button" className="ag-button ag-primary" onClick={() => void update()}
+          disabled={disabled || pending || updating || !version?.updateAvailable}>{pending ? '正在提交…' : '确认更新'}</button>
+      </>}
+    </div>
+  </section>;
 }
 
 export function FilesPanel({ projectId, files, tab, selected, uploading, uploads, progress, onPause, onCancelUpload, onTab, onPick, onUpload, onDone, readOnly, onDelete }: {
@@ -249,6 +330,7 @@ export function AccountPanel({ engine, link, busy, testing, test, onTest, onChec
           </form>
         </>
       )}
+      <CliUpdatePanel disabled={busy || testing} />
     </div>
   );
 }

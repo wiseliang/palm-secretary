@@ -1,0 +1,4 @@
+[Service]
+ReadWritePaths=/var/lib/palm-antigravity-cli
+# Optional HTTPS proxy for the official manifest and release package.
+# Environment=PALM_AGY_CLI_PROXY=http://127.0.0.1:7898

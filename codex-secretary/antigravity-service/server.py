@@ -12,6 +12,7 @@ import socket
 import socketserver
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -23,6 +24,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from provider import apply_model, catalog_from_session, invalidate, model_catalog, usage_snapshot
 from handoff_files import HandoffError, MAX_WIRE, TOKEN, WORKSPACE_GUIDE, install, preview_text, receipt, restore, snapshot
 from uploads import AttachmentUploads, CHUNK_SIZE, UploadError
+import cli_update
 
 ORIGIN = os.environ.get("PALM_AGY_ORIGIN", "http://localhost").rstrip("/")
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/palm-antigravity"))
@@ -57,6 +59,8 @@ running = None
 login = None
 engine_result = None
 conversation_checking = False
+cli_job = {"state": "idle"}
+cli_manifest = None
 db = None
 uploads = None
 active_uploads = {}
@@ -83,6 +87,68 @@ class DialogueIssue(PublicError):
 
 def now():
     return int(time.time())
+
+
+def cli_status(refresh=False):
+    global cli_manifest
+    with lock:
+        job = dict(cli_job)
+    available = os.access(cli_update.BASE, os.W_OK)
+    latest = installed = None
+    error = None
+    try:
+        installed = cli_update.installed_version()
+        if job["state"] != "running" and (refresh or not cli_manifest or now() - cli_manifest[0] >= 300):
+            cli_manifest = now(), cli_update.release_manifest()
+        if cli_manifest:
+            latest = cli_manifest[1].version
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        error = "暂时无法检查 Antigravity CLI 更新，请稍后重试。"
+    return {"installedVersion": installed, "latestVersion": latest, "job": job, "enabled": available,
+            "updateAvailable": bool(installed and latest and cli_update.newer(installed, latest)), "error": error}
+
+
+def run_cli_update(version):
+    def verify():
+        with Wire("cli-candidate", rpc_timeout=10) as wire:
+            wire.acp()
+            return wire.engine_version
+
+    try:
+        release = cli_update.release_manifest()
+        if release.version != version:
+            raise PublicError("官方最新版本已变化，请重新检查更新。", 409)
+        if cli_update.newer(cli_update.installed_version(), version):
+            cli_update.install(release, verify)
+            invalidate()
+        result = {"state": "succeeded", "message": f"Antigravity CLI {version} 已就绪。"}
+    except PublicError as error:
+        result = {"state": "failed", "message": str(error)}
+    except Exception:
+        log.exception("Antigravity CLI update failed")
+        result = {"state": "failed", "message": "Antigravity CLI 更新失败，仍可继续使用原版本。"}
+    with lock:
+        cli_job.update(result)
+        start_next_queued()
+
+
+def start_cli_update(version):
+    if not isinstance(version, str) or not cli_update.VERSION.fullmatch(version):
+        raise PublicError("请先检查可更新版本。")
+    with lock:
+        if cli_job["state"] == "running":
+            raise PublicError("Antigravity CLI 正在更新。", 409)
+        if running or login or conversation_checking or query("SELECT 1 FROM turns WHERE status='queued' LIMIT 1"):
+            raise PublicError("请等待任务、授权或测试结束后再更新。", 409)
+        if not os.access(cli_update.BASE, os.W_OK):
+            raise PublicError("此部署尚未启用网页 CLI 更新。", 503)
+        if shutil.disk_usage(cli_update.BASE).free < 2 * 1024 ** 3:
+            raise PublicError("磁盘可用空间不足 2 GiB，请清理后重试。", 507)
+        if not cli_manifest or cli_manifest[1].version != version or not cli_update.newer(cli_update.installed_version(), version):
+            raise PublicError("当前版本无需更新，请重新检查。", 409)
+        cli_job.update(state="running", message=None)
+        threading.Thread(target=run_cli_update, args=(version,), daemon=True).start()
+        return dict(cli_job)
 
 
 def identifier():
@@ -366,8 +432,10 @@ class Wire:
         return message.get("result") or {}
 
     def acp(self):
-        if not self.receive(10).get("ok"):
+        hello = self.receive(10)
+        if not hello.get("ok"):
             raise ConnectionError("Antigravity 执行服务未启动。")
+        self.engine_version = hello.get("version")
         return self.call("initialize", {
             "protocolVersion": 1, "clientCapabilities": {},
             "clientInfo": {"name": "palm-antigravity", "version": "1.0.0"},
@@ -424,7 +492,7 @@ def split_provider_warning(reply):
 def probe():
     global engine_result
     with lock:
-        if running or conversation_checking:
+        if running or conversation_checking or cli_job["state"] == "running":
             return engine_result or "unknown"
         if login:
             return "authorizing"
@@ -458,7 +526,7 @@ def release_login(token):
 def begin_login():
     global login, engine_result
     with lock:
-        if running or conversation_checking:
+        if running or conversation_checking or cli_job["state"] == "running":
             raise PublicError("请在任务结束后再授权。", 409)
         if login:
             return {"url": login["url"], "token": login["token"]}
@@ -636,7 +704,7 @@ def record_failure(turn_id, code, uncertain=False, reply=None, details=None):
 def conversation_test(project_id):
     global conversation_checking, engine_result
     with lock:
-        if running or login or conversation_checking:
+        if running or login or conversation_checking or cli_job["state"] == "running":
             raise PublicError("请等当前任务、账号授权或对话测试结束后再试。", 409)
         selected = project(project_id)["model"] if project_id is not None else None
         conversation_checking = True
@@ -840,7 +908,7 @@ def process_turn(state, record, prompt, attachments):
 
 def start_next_queued():
     global running
-    if running or login or conversation_checking or engine_result == "authorization_required":
+    if running or login or conversation_checking or cli_job["state"] == "running" or engine_result == "authorization_required":
         return
     queued = query("""
         SELECT t.id,t.chat_id,t.prompt,t.attachments,t.model FROM turns t
@@ -881,6 +949,8 @@ def start_turn(chat_id, body):
             if previous[0]["chat_id"] != chat_id:
                 raise PublicError("任务编号冲突。", 409)
             return {"id": request_id}
+        if cli_job["state"] == "running":
+            raise PublicError("Antigravity CLI 正在更新，请稍后提交任务。", 409)
         if login or engine_result == "authorization_required":
             raise PublicError("请先授权 Google 账号。", 409)
         if query("SELECT count(*) AS size FROM turns WHERE status='queued'")[0]["size"] >= 20:
@@ -1190,6 +1260,8 @@ class Handler(BaseHTTPRequestHandler):
             raise PublicError("请从掌心助理网页发起请求。", 403)
 
         if not mutate:
+            if path == "/api/antigravity/cli/version":
+                return self.send_json(cli_status(params.get("refresh") == "1"))
             if path == "/api/antigravity/state":
                 return self.send_json(state_view(params.get("project"), params.get("chat"), params.get("turn")))
             if path == "/api/antigravity/download":
@@ -1242,6 +1314,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = save_upload(params.get("project"), params.get("name"), self.rfile, self.length())
                 return self.send_json(result, 201)
             body = self.body()
+            if path == "/api/antigravity/cli/update":
+                return self.send_json(start_cli_update(body.get("version")), 202)
             if path == "/api/antigravity/uploads/open":
                 return self.send_json(uploads.open(body.get("project"), body))
             if path == "/api/antigravity/uploads/complete":

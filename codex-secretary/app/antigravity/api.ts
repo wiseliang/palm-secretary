@@ -2,6 +2,11 @@ export type Engine = 'unknown' | 'authorization_required' | 'authorizing' | 'rea
 export type TurnStatus = 'queued' | 'running' | 'waiting' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'stopped';
 export type FailureCode = 'authorization' | 'region' | 'quota' | 'model' | 'timeout' | 'connection' | 'upstream' | 'no_response' | 'response_limit' | 'interrupted';
 export type ConversationTest = { ok: boolean; model: string | null; code: FailureCode | null; message: string; checkedAt: number };
+export type CliJob = { state: 'idle' | 'running' | 'succeeded' | 'failed'; message?: string | null };
+export type CliVersion = {
+  installedVersion: string | null; latestVersion: string | null; job: CliJob;
+  enabled: boolean; updateAvailable: boolean; error: string | null;
+};
 
 export type Project = { id: string; name: string; archived?: number; model?: string | null };
 export type Chat = { id: string; title: string; updated: number; archived?: number };
@@ -77,6 +82,10 @@ export function post<T = { ok: boolean }>(path: string, body: unknown) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+export function getCliVersion(refresh = false, signal?: AbortSignal) {
+  return request<CliVersion>(refresh ? 'cli/version?refresh=1' : 'cli/version', { signal });
 }
 
 function fileUrl(project: string, name: string) {

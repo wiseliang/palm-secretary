@@ -43,3 +43,4 @@ jobs:
       - run: npm run check
       - run: npm run build
       - run: npm run test:all
+      - run: python3 antigravity-service/tests/cli.py
