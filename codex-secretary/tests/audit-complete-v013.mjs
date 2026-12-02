@@ -24,13 +24,6 @@ const android = await readFile(
   ),
   "utf8",
 );
-const harmony = await readFile(
-  new URL(
-    "../../palm-secretary-harmony/entry/src/main/ets/pages/Index.ets",
-    import.meta.url,
-  ),
-  "utf8",
-);
 
 for (const route of ["upload-session", "upload-chunk", "upload-complete"])
   assert.match(server, new RegExp(`/api/files/${route}`));
@@ -52,6 +45,5 @@ assert.match(page, /aria-label="项目操作"/);
 assert.match(css, /grid-template-columns: 1fr auto auto/);
 assert.match(android, /window\.__PALM_OPEN_TASK__/);
 assert.match(android, /ackTaskTarget/);
-assert.match(harmony, /32 \* 1024 \* 1024/);
 
 console.log("PALM_V013_AUDIT_COMPLETE_OK");

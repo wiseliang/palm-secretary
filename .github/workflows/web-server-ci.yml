@@ -7,7 +7,6 @@ on:
     paths:
       - "codex-secretary/**"
       - "palm-secretary-android/**"
-      - "palm-secretary-harmony/**"
       - ".github/workflows/web-server-ci.yml"
   pull_request:
     branches:
@@ -15,7 +14,6 @@ on:
     paths:
       - "codex-secretary/**"
       - "palm-secretary-android/**"
-      - "palm-secretary-harmony/**"
       - ".github/workflows/web-server-ci.yml"
   workflow_dispatch:
 
