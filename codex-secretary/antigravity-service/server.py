@@ -1,6 +1,7 @@
 """Same-origin browser companion. Nginx validates the existing Palm session."""
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import re
 import secrets
 import select
 import shutil
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -17,6 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -55,12 +58,16 @@ WARNING_LINE = re.compile(r"^\s*⚠\ufe0f?\s+([A-Z_]+)\s*\(code\s+([0-9]+)\):\s*
 log = logging.getLogger("palm-antigravity")
 
 lock = threading.RLock()
+cli_lock = threading.Lock()
 running = None
 login = None
+login_starting = False
+probing = False
 engine_result = None
 conversation_checking = False
 cli_job = {"state": "idle"}
 cli_manifest = None
+cli_version_cache = None
 db = None
 uploads = None
 active_uploads = {}
@@ -89,6 +96,20 @@ def now():
     return int(time.time())
 
 
+def cached_installed_version():
+    global cli_version_cache
+    binary_path = cli_update.binary()
+    info = binary_path.stat()
+    fingerprint = (str(binary_path), info.st_ino, info.st_mtime_ns, info.st_size)
+    with cli_lock:
+        if cli_version_cache and cli_version_cache[0] == fingerprint:
+            return cli_version_cache[1]
+    version = cli_update.installed_version()
+    with cli_lock:
+        cli_version_cache = (fingerprint, version)
+    return version
+
+
 def cli_status(refresh=False):
     global cli_manifest
     with lock:
@@ -97,11 +118,17 @@ def cli_status(refresh=False):
     latest = installed = None
     error = None
     try:
-        installed = cli_update.installed_version()
-        if job["state"] != "running" and (refresh or not cli_manifest or now() - cli_manifest[0] >= 300):
-            cli_manifest = now(), cli_update.release_manifest()
-        if cli_manifest:
-            latest = cli_manifest[1].version
+        installed = cached_installed_version()
+        with cli_lock:
+            manifest = cli_manifest
+            should_fetch = job["state"] != "running" and (refresh or not manifest or now() - manifest[0] >= 300)
+        if should_fetch:
+            fetched = (now(), cli_update.release_manifest())
+            with cli_lock:
+                cli_manifest = fetched
+                manifest = fetched
+        if manifest:
+            latest = manifest[1].version
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         error = "暂时无法检查 Antigravity CLI 更新，请稍后重试。"
     return {"installedVersion": installed, "latestVersion": latest, "job": job, "enabled": available,
@@ -178,6 +205,7 @@ def initialize_db():
     db.row_factory = sqlite3.Row
     db.executescript("""
         PRAGMA journal_mode=WAL;
+        PRAGMA busy_timeout=5000;
         PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL
@@ -490,65 +518,89 @@ def split_provider_warning(reply):
 
 
 def probe():
-    global engine_result
+    global engine_result, probing
     with lock:
-        if running or conversation_checking or cli_job["state"] == "running":
+        if running or conversation_checking or probing or login_starting or cli_job["state"] == "running":
             return engine_result or "unknown"
         if login:
             return "authorizing"
+        probing = True
+    status = None
+    try:
         with Wire("acp") as wire:
             try:
                 wire.acp()
                 result = wire.call("session/new", {"cwd": "/home/antigravity/workspaces", "mcpServers": []})
-                if result.get("sessionId"):
+                if isinstance(result, dict) and result.get("sessionId"):
                     try:
                         wire.call("session/close", {"sessionId": result["sessionId"]}, timeout=4)
                     except (RpcError, OSError):
                         pass
-                engine_result = "ready"
+                status = "ready"
             except RpcError as error:
                 if not auth_required(error):
                     raise
-                engine_result = "authorization_required"
-        if engine_result == "ready":
-            start_next_queued()
-        return engine_result
+                status = "authorization_required"
+    finally:
+        with lock:
+            probing = False
+            if status is not None:
+                engine_result = status
+                if engine_result == "ready":
+                    start_next_queued()
+    return status or engine_result or "unknown"
 
 
 def release_login(token):
     global login
     with lock:
         if login and login["token"] == token:
+            timer = login.get("timer")
+            if timer:
+                timer.cancel()
             login["wire"].close()
             login = None
 
 
 def begin_login():
-    global login, engine_result
+    global login, login_starting, engine_result
     with lock:
-        if running or conversation_checking or cli_job["state"] == "running":
+        if running or conversation_checking or probing or cli_job["state"] == "running":
             raise PublicError("请在任务结束后再授权。", 409)
         if login:
             return {"url": login["url"], "token": login["token"]}
+        if login_starting:
+            raise PublicError("正在生成 Google 授权链接，请稍候。", 409)
+        login_starting = True
+    wire = None
+    try:
         wire = Wire("login")
-        try:
-            result = wire.receive(35)
-            if result.get("already"):
-                wire.close()
-                engine_result = "ready"
-                return {"already": True}
-            url = urlsplit(result.get("url", ""))
-            if url.scheme != "https" or url.netloc != "accounts.google.com":
-                raise PublicError(result.get("error", "暂时无法生成 Google 授权链接。"), 502)
-        except BaseException:
+        result = wire.receive(35)
+        if result.get("already"):
             wire.close()
-            raise
+            wire = None
+            with lock:
+                engine_result = "ready"
+                start_next_queued()
+            return {"already": True}
+        url = urlsplit(result.get("url", ""))
+        if url.scheme != "https" or url.netloc != "accounts.google.com":
+            raise PublicError(result.get("error", "暂时无法生成 Google 授权链接。"), 502)
         token = secrets.token_urlsafe(32)
-        login = {"wire": wire, "token": token, "url": url.geturl(), "used": False}
         timer = threading.Timer(600, release_login, args=(token,))
         timer.daemon = True
-        timer.start()
-        return {"url": login["url"], "token": token}
+        with lock:
+            login = {"wire": wire, "token": token, "url": url.geturl(), "used": False, "timer": timer}
+            wire = None
+            timer.start()
+            return {"url": login["url"], "token": token}
+    except BaseException:
+        if wire is not None:
+            wire.close()
+        raise
+    finally:
+        with lock:
+            login_starting = False
 
 
 def finish_login(token, code):
@@ -837,15 +889,18 @@ def process_turn(state, record, prompt, attachments):
                 except TimeoutError:
                     message = {}
                 method = message.get("method")
-                data = message.get("params", {})
+                raw_params = message.get("params")
+                data = raw_params if isinstance(raw_params, dict) else {}
                 if method == "session/request_permission":
                     tool_activity = True
                     permission(wire, state, message, session_id)
                 elif method == "session/update" and data.get("sessionId") == session_id:
-                    update = data.get("update") or {}
+                    update = data.get("update")
+                    update = update if isinstance(update, dict) else {}
                     kind = update.get("sessionUpdate")
                     if kind == "agent_message_chunk":
-                        content = update.get("content") or {}
+                        content = update.get("content")
+                        content = content if isinstance(content, dict) else {}
                         if content.get("type") == "text":
                             buffered += str(content.get("text", ""))
                     elif kind in ("tool_call", "tool_call_update"):
@@ -860,7 +915,8 @@ def process_turn(state, record, prompt, attachments):
                     buffered = ""
                     last_flush = time.monotonic()
                 if finished:
-                    reason = wire.result(message).get("stopReason", "")
+                    res = wire.result(message)
+                    reason = res.get("stopReason", "") if isinstance(res, dict) else ""
                     if reason == "cancelled":
                         update_turn(turn_id, "cancelled")
                     else:
@@ -869,7 +925,9 @@ def process_turn(state, record, prompt, attachments):
                         if issue:
                             record_failure(turn_id, issue, tool_activity or bool(partial.strip()), partial)
                         elif reason == "end_turn" and (reply.strip() or tool_activity):
-                            update_turn(turn_id, "completed")
+                            with lock:
+                                capture_results(turn_id, record["project_id"])
+                                update_turn(turn_id, "completed")
                         elif reason == "end_turn":
                             record_failure(turn_id, "no_response")
                         elif tool_activity:
@@ -880,7 +938,9 @@ def process_turn(state, record, prompt, attachments):
                             update_turn(turn_id, "stopped", "Antigravity 已结束这一轮，请查看已有回复。", "upstream")
                     return
             record_failure(turn_id, "timeout", True)
-    except (OSError, ValueError, RpcError, PublicError) as error:
+    except Exception as error:
+        if not isinstance(error, (OSError, ValueError, RpcError, PublicError)):
+            log.exception("Unexpected error during ACP turn")
         issue = dialogue_failure(error)
         if issue == "upstream":
             log.warning("ACP turn failed (%s)", type(error).__name__)
@@ -908,7 +968,7 @@ def process_turn(state, record, prompt, attachments):
 
 def start_next_queued():
     global running
-    if running or login or conversation_checking or cli_job["state"] == "running" or engine_result == "authorization_required":
+    if running or login or login_starting or probing or conversation_checking or cli_job["state"] == "running" or engine_result == "authorization_required":
         return
     queued = query("""
         SELECT t.id,t.chat_id,t.prompt,t.attachments,t.model FROM turns t
@@ -1183,6 +1243,11 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "Palm"
     sys_version = ""
 
+    def setup(self):
+        super().setup()
+        with contextlib.suppress(OSError):
+            self.connection.settimeout(30)
+
     def address_string(self):
         return "local"
 
@@ -1191,7 +1256,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def write_headers(self, status, kind, length, extra=()):
         self.send_response(status)
-        self.send_header("Content-Type", kind)
+        if kind:
+            self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1201,9 +1267,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.end_headers()
 
-    def send_json(self, value, status=200):
+    def send_json(self, value, status=200, etag=False):
         data = json.dumps(value, ensure_ascii=False).encode()
-        self.write_headers(status, "application/json; charset=utf-8", len(data))
+        extra = ()
+        if etag and status == 200:
+            tag = 'W/"' + hashlib.sha256(data).hexdigest()[:24] + '"'
+            extra = (("ETag", tag),)
+            inm = self.headers.get("If-None-Match", "")
+            if inm and any(part.strip() == tag for part in inm.split(",")):
+                self.write_headers(304, None, 0, extra)
+                return
+        self.write_headers(status, "application/json; charset=utf-8", len(data), extra)
         if self.command != "HEAD":
             self.wfile.write(data)
 
@@ -1263,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/antigravity/cli/version":
                 return self.send_json(cli_status(params.get("refresh") == "1"))
             if path == "/api/antigravity/state":
-                return self.send_json(state_view(params.get("project"), params.get("chat"), params.get("turn")))
+                return self.send_json(state_view(params.get("project"), params.get("chat"), params.get("turn")), etag=True)
             if path == "/api/antigravity/download":
                 return self.download(params.get("project"), params.get("name"), params.get("kind", "outbox"))
             if path == "/api/antigravity/preview":
@@ -1377,6 +1451,10 @@ class Handler(BaseHTTPRequestHandler):
         except (RpcError, ValueError, TypeError) as error:
             log.warning("Request could not complete (%s)", type(error).__name__)
             self.send_json({"error": "操作未完成，请检查输入或 Antigravity 状态。"}, 502)
+        except Exception:
+            log.exception("Unhandled error during %s", self.command)
+            with contextlib.suppress(OSError):
+                self.send_json({"error": "服务暂时不可用，请稍后重试。"}, 500)
 
     def do_GET(self):
         self.handle_route(False)
@@ -1387,9 +1465,30 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_route(True)
 
 
-class UnixHTTP(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+class UnixHTTP(socketserver.UnixStreamServer):
     request_queue_size = 32
+    max_workers = 16
+
+    def __init__(self, server_address, RequestHandlerClass):
+        self._pool = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="palm-http")
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        self._pool.submit(self._process_request_thread, request, client_address)
+
+    def _process_request_thread(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=False, cancel_futures=False)
 
 
 class HandoffHandler(Handler):
@@ -1488,6 +1587,26 @@ class HandoffHandler(Handler):
             raise PublicError("Antigravity 项目有排队、执行中或待核对的任务，请处理后再接替。", 409)
 
 
+def cleanup_stale_artifacts():
+    cutoff = time.time() - 7 * 86400
+    with contextlib.suppress(OSError):
+        for entry in WORK.iterdir():
+            if entry.name.startswith(".dialog-check-") and entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+    recovery_root = WORK / ".palm-handoff-recovery"
+    if recovery_root.is_dir() and not recovery_root.is_symlink():
+        entries = []
+        with contextlib.suppress(OSError):
+            for entry in recovery_root.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    with contextlib.suppress(OSError):
+                        entries.append((entry.stat().st_mtime, entry))
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for index, (mtime, entry) in enumerate(entries):
+            if index >= 5 or mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
 def main():
     import grp
     global uploads
@@ -1496,7 +1615,11 @@ def main():
     initialize_db()
     uploads = AttachmentUploads(db, lock, WORK, file_folder, writable, require_space, name_ok)
     uploads.initialize()
+    cleanup_stale_artifacts()
+    with lock:
+        start_next_queued()
     WEB_SOCKET.unlink(missing_ok=True)
+    private_server = None
     with UnixHTTP(str(WEB_SOCKET), Handler) as service:
         group_name = os.environ.get("PALM_AGY_WEB_GROUP", "www-data")
         os.chown(WEB_SOCKET, -1, grp.getgrnam(group_name).gr_gid)
@@ -1508,7 +1631,26 @@ def main():
             os.chown(internal, -1, grp.getgrnam(HANDOFF_GROUP).gr_gid)
             internal.chmod(0o660)
             threading.Thread(target=private_server.serve_forever, daemon=True).start()
-        service.serve_forever()
+
+        def handle_shutdown(signum, _frame):
+            log.info("Shutting down palm-antigravity on signal %s", signum)
+            with lock:
+                if running:
+                    running["cancel"].set()
+            threading.Thread(target=service.shutdown, daemon=True).start()
+            if private_server is not None:
+                threading.Thread(target=private_server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, handle_shutdown)
+        signal.signal(signal.SIGINT, handle_shutdown)
+        try:
+            service.serve_forever()
+        finally:
+            if private_server is not None:
+                private_server.server_close()
+            if db is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    db.close()
 
 
 if __name__ == "__main__":
