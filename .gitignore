@@ -8,15 +8,11 @@
 !codex-secretary/**
 !palm-secretary-android/
 !palm-secretary-android/**
-!palm-secretary-harmony/
-!palm-secretary-harmony/**
 
 # Dependencies and generated output
 **/node_modules/
-**/oh_modules/
 **/build/
 **/.gradle/
-**/.hvigor/
 **/.next/
 **/.vinext/
 **/.wrangler/
