@@ -71,9 +71,11 @@ const UPLOAD_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}
 export class ProjectStore {
   private readonly stateDir: string;
   private readonly stateFile: string;
+  private workspaceReal: string | undefined;
   private state: StoreState = { version: 8, projects: [], threads: [], tasks: [] };
   private writeQueue: Promise<void> = Promise.resolve();
   private committedState = structuredClone(this.state);
+  private committedJson = '';
   private writeGeneration = 0;
 
   constructor(private readonly workspace: string) {
@@ -83,6 +85,7 @@ export class ProjectStore {
 
   async initialize(): Promise<void> {
     await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    this.workspaceReal = await realpath(this.workspace);
     let stateRead = false;
     try {
       const source = await readFile(this.stateFile, 'utf8');
@@ -566,7 +569,7 @@ export class ProjectStore {
     // Reject links in every existing component, including project/inbox roots.
     // Also supports a not-yet-created upload destination.
     let current = this.workspace;
-    const workspaceReal = realpathSync(this.workspace);
+    const workspaceReal = this.workspaceReal ?? (this.workspaceReal = realpathSync(this.workspace));
     for (const segment of path.relative(this.workspace, resolved).split(path.sep)) {
       current = path.join(current, segment);
       try {
@@ -758,7 +761,7 @@ export class ProjectStore {
   }
 
   private async persist(): Promise<void> {
-    const data = `${JSON.stringify(this.state, null, 2)}\n`;
+    const data = `${JSON.stringify(this.state)}\n`;
     const generation = this.writeGeneration;
     const operation = this.writeQueue.then(async () => {
       if (generation !== this.writeGeneration) throw new Error('前序保存失败，请重试当前操作');
@@ -766,12 +769,14 @@ export class ProjectStore {
       try {
         if (this.committedState.projects.length) {
           const backup = `${this.stateFile}.backup`;
-          await writeFile(`${backup}.tmp`, `${JSON.stringify(this.committedState, null, 2)}\n`, { mode: 0o600 });
+          const backupData = this.committedJson || `${JSON.stringify(this.committedState)}\n`;
+          await writeFile(`${backup}.tmp`, backupData, { mode: 0o600 });
           await rename(`${backup}.tmp`, backup);
         }
         await writeFile(temporary, data, { mode: 0o600 });
         await rename(temporary, this.stateFile);
         this.committedState = JSON.parse(data) as StoreState;
+        this.committedJson = data;
       } catch (error) {
         this.writeGeneration += 1;
         this.state = structuredClone(this.committedState);

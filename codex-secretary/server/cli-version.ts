@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { sanitizedProcessEnv } from './app-server.js';
 
 export type CliVersionStatus = {
   state: 'current' | 'update_available' | 'unavailable' | 'disabled';
@@ -135,15 +136,12 @@ export class CliVersionChecker {
     const commandOptions: CommandOptions = {
       timeout: this.options.timeoutMs,
       maxBuffer: 256 * 1024,
-      env: {
-        ...process.env,
-        ...(this.options.proxyUrl ? {
-          HTTP_PROXY: this.options.proxyUrl,
-          HTTPS_PROXY: this.options.proxyUrl,
-          http_proxy: this.options.proxyUrl,
-          https_proxy: this.options.proxyUrl,
-        } : {}),
-      },
+      env: sanitizedProcessEnv(this.options.proxyUrl ? {
+        HTTP_PROXY: this.options.proxyUrl,
+        HTTPS_PROXY: this.options.proxyUrl,
+        http_proxy: this.options.proxyUrl,
+        https_proxy: this.options.proxyUrl,
+      } : undefined),
     };
     try {
       const [installedResult, latestResult] = await Promise.all([

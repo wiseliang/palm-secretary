@@ -6,6 +6,14 @@ import { config } from './config.js';
 
 const packageVersion = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
 
+const SECRET_ENV_KEYS = ['WORKBOOK_STORAGE_SECRET', 'SESSION_SECRET', 'APP_PASSWORD_HASH'] as const;
+
+export function sanitizedProcessEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of SECRET_ENV_KEYS) delete env[key];
+  return extra ? { ...env, ...extra } : env;
+}
+
 type JsonRecord = Record<string, unknown>;
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
 
@@ -31,18 +39,15 @@ export class CodexBridge extends EventEmitter {
   private async start(): Promise<void> {
     const delay = this.retryAfter - Date.now();
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    const childEnv = { ...process.env };
-    for (const key of ['WORKBOOK_STORAGE_SECRET', 'SESSION_SECRET', 'APP_PASSWORD_HASH']) delete childEnv[key];
     const child = spawn(config.codexBin, [...config.codexArgsPrefix, 'app-server', '--listen', 'stdio://'], {
       cwd: config.workspace,
-      env: {
-        ...childEnv,
+      env: sanitizedProcessEnv({
         HOME: config.codexUserHome,
         CODEX_HOME: config.codexHome,
         HTTP_PROXY: config.proxyUrl,
         HTTPS_PROXY: config.proxyUrl,
         ALL_PROXY: config.proxyUrl,
-      },
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
@@ -139,20 +144,30 @@ export class CodexBridge extends EventEmitter {
   }
 
   async close(): Promise<void> {
-    this.child?.kill('SIGTERM');
+    const child = this.child;
+    this.child = null;
+    this.readyPromise = null;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('Codex App Server 已关闭'));
+    }
+    this.pending.clear();
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        resolve();
+      }, 2_000);
+      timer.unref();
+      child.once('close', () => { clearTimeout(timer); resolve(); });
+    });
   }
 
   async restart(): Promise<void> {
-    const child = this.child;
-    if (child) {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        }, 3_000);
-        child.once('close', () => { clearTimeout(timer); resolve(); });
-      });
-    }
+    await this.close();
+    this.failures = 0;
+    this.retryAfter = 0;
     await this.ready();
   }
 }
