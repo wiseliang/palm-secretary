@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
@@ -139,4 +140,42 @@ assert.match(configSource, /quizModel:\s*process\.env\.QUIZ_MODEL\?\.trim\(\)\s*
   'Quiz 必须支持独立 QUIZ_MODEL，并以 Sol 为安全默认值');
 assert.match(indexSource, /new QuizAnalyzer\(async \(\) => \(\{ model: config\.quizModel, effort: 'low' \}\)\)/,
   'QuizAnalyzer 不得继续跟随聊天默认项目模型');
+assert.doesNotMatch(indexSource, /loginAttempts\.clear\s*\(/,
+  '登录限流清理不得清空尚未过期的活跃限制记录');
+
+// Regression: bridge going offline while turn/start is in flight must not emit an unhandledRejection.
+process.env.SESSION_SECRET ??= 'quiz-v031-test-session-secret';
+const { QuizAnalyzer } = await import('../dist-server/quiz-analyzer.js');
+const offlineAnalyzer = new QuizAnalyzer(async () => ({ model: 'gpt-5.6-sol', effort: 'low' }));
+const fakeBridge = Object.assign(new EventEmitter(), {
+  ready: async () => undefined,
+  close: async () => undefined,
+  call: async (method) => {
+    if (method === 'thread/start') return { thread: { id: 'thread-offline-regression' } };
+    if (method === 'turn/start') {
+      return new Promise((_resolve, reject) => {
+        setTimeout(() => {
+          fakeBridge.emit('offline', { reason: 'disconnect during turn/start' });
+          reject(new Error('Codex App Server 已退出 (SIGTERM)'));
+        }, 10);
+      });
+    }
+    return {};
+  },
+});
+offlineAnalyzer.bridge = fakeBridge;
+const unhandled = [];
+const onUnhandled = (reason) => unhandled.push(reason);
+process.on('unhandledRejection', onUnhandled);
+try {
+  await assert.rejects(() => offlineAnalyzer.analyze(request));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(unhandled.length, 0, `不得触发未处理的 Promise 拒绝: ${String(unhandled[0])}`);
+  assert.equal(fakeBridge.listenerCount('message'), 0, 'message 监听器必须清理');
+  assert.equal(fakeBridge.listenerCount('offline'), 0, 'offline 监听器必须清理');
+} finally {
+  process.off('unhandledRejection', onUnhandled);
+  await offlineAnalyzer.close();
+}
+
 console.log('PALM_V031_QUIZ_OK');

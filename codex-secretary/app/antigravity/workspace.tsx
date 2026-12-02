@@ -56,10 +56,12 @@ function resultName(href: string | undefined, files: FileItem[]) {
   }
 }
 
+const MARKDOWN_PLUGINS = [remarkGfm];
+
 const Reply = memo(function Reply({ text, projectId, files }: { text: string; projectId: string | null; files: FileItem[] }) {
   return (
     <div className="ag-markdown">
-      <Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
+      <Markdown skipHtml remarkPlugins={MARKDOWN_PLUGINS} components={{
         a: ({ children, href }) => {
           const name = resultName(href, files);
           if (projectId && name) return <a href={downloadHref(projectId, name)} download={name}>{children}</a>;
@@ -431,6 +433,14 @@ export default function Workspace() {
     });
   }
 
+  const actionsRef = useRef({ cancel, openPanel, retry });
+  useEffect(() => {
+    actionsRef.current = { cancel, openPanel, retry };
+  });
+  const stableCancel = useCallback((turnId: string) => actionsRef.current.cancel(turnId), []);
+  const stableOpenPanel = useCallback((next: Panel) => actionsRef.current.openPanel(next), []);
+  const stableRetry = useCallback((turn: Turn) => actionsRef.current.retry(turn), []);
+
   const signedOut = fault?.status === 401;
   const showWorkspace = Boolean(data && !signedOut);
   const navPanel = panel === 'tasks' || panel === 'files' || panel === 'handoffs' ? panel : null;
@@ -480,7 +490,7 @@ export default function Workspace() {
               <div className="ag-timeline">
                 <div className="ag-timeline-inner" ref={replyContentRef} tabIndex={-1} role="region" aria-label="对话记录">
                 {data.turns.length ? data.turns.map((turn) => <TurnView key={turn.id} turn={turn} projectId={projectId} files={data.outbox}
-                  onCancel={cancel} onRecovery={openPanel} onRetry={archived ? undefined : retry} />) :
+                  onCancel={stableCancel} onRecovery={stableOpenPanel} onRetry={archived ? undefined : stableRetry} />) :
                   data.engine === 'unknown' ? <EmptyConversation title="检查 Antigravity 连接" text="目前无法确认 Google 登录状态。" action="查看对话状态" onAction={() => openPanel('account')} /> :
                   !ready ? <EmptyConversation title="连接你的 Antigravity" text="用自己的 Google 账号授权一次，之后可以在手机上直接发任务。" action="连接 Google 账号" onAction={() => openPanel('account')} /> :
                   !projectId ? <EmptyConversation title="新建一个项目" text="在项目里保存对话、附件和生成的文件。" action="新建项目" onAction={() => openPanel('project')} /> :

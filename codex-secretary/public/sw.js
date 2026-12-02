@@ -1,4 +1,4 @@
-const CACHE = 'palm-secretary-shell-v12';
+const CACHE = 'palm-secretary-shell-v13';
 const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -23,8 +23,14 @@ self.addEventListener('fetch', (event) => {
     event.request.method !== 'GET'
   ) return;
   event.respondWith(fetch(event.request).then((response) => {
-    const copy = response.clone();
-    caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+    if (response.ok && response.status === 200 && response.type === 'basic') {
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => undefined));
+    }
     return response;
-  }).catch(() => caches.match(event.request).then((cached) => cached || caches.match('/'))));
+  }).catch(() => caches.match(event.request).then((cached) => {
+    if (cached) return cached;
+    if (event.request.mode === 'navigate') return caches.match('/');
+    return Response.error();
+  })));
 });

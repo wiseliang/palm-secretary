@@ -76,6 +76,36 @@ export function getSnapshot({ projectId, chatId, turnId }: Scope, signal?: Abort
   return request<Snapshot>('state?' + search, { signal });
 }
 
+export async function getSnapshotConditional(
+  { projectId, chatId, turnId }: Scope,
+  etag?: string | null,
+  signal?: AbortSignal,
+): Promise<{ snapshot: Snapshot | null; etag: string | null; notModified: boolean }> {
+  const search = new URLSearchParams();
+  if (projectId) search.set('project', projectId);
+  if (chatId) search.set('chat', chatId);
+  if (turnId) search.set('turn', turnId);
+  const headers: Record<string, string> = {};
+  if (etag) headers['If-None-Match'] = etag;
+  const response = await fetch(prefix + 'state?' + search, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers,
+    signal,
+  });
+  const nextEtag = response.headers.get('etag');
+  if (response.status === 304) {
+    return { snapshot: null, etag: nextEtag ?? etag ?? null, notModified: true };
+  }
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string' ? payload.error : '';
+    const message = response.status === 401 ? '请先登录掌心助理。' : detail || '服务暂不可用，请稍后重试。';
+    throw new WorkspaceError(message, response.status);
+  }
+  return { snapshot: payload as Snapshot, etag: nextEtag, notModified: false };
+}
+
 export function post<T = { ok: boolean }>(path: string, body: unknown) {
   return request<T>(path, {
     method: 'POST',

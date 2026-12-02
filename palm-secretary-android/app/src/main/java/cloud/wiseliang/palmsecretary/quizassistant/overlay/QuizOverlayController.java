@@ -17,10 +17,19 @@ public final class QuizOverlayController {
     public QuizOverlayController(Context context, Runnable manualCapture, Runnable dismissed) {
         // Bind both overlays to a fresh accessibility window context for this connection.
         // A service's cached WindowManager can retain an invalid token after rebinding.
-        Context overlayContext = Build.VERSION.SDK_INT >= 30
-            ? context.createWindowContext(((DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE))
-                .getDisplay(Display.DEFAULT_DISPLAY), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
-            : context;
+        Context overlayContext = context;
+        if (Build.VERSION.SDK_INT >= 30) {
+            DisplayManager displayManager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
+            Display display = displayManager != null ? displayManager.getDisplay(Display.DEFAULT_DISPLAY) : null;
+            if (display != null) {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    overlayContext = context.createWindowContext(display, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null);
+                } else {
+                    overlayContext = context.createDisplayContext(display)
+                        .createWindowContext(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null);
+                }
+            }
+        }
         WindowManager windowManager = (WindowManager) overlayContext.getSystemService(Context.WINDOW_SERVICE);
         answerCard = new AnswerCardController(overlayContext, windowManager, manualCapture, dismissed);
         floatingBall = new FloatingBallController(overlayContext, windowManager, manualCapture::run);

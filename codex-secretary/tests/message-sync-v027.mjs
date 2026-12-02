@@ -55,3 +55,37 @@ assert.deepEqual(parse(snapshot), parse(snapshot), 'history keys remain stable')
 assert.equal(parse(snapshot)[0].itemId, 'i');
 const legacy = { turns: [{ items: [{ type: 'agentMessage', text: 'legacy' }] }] };
 assert.deepEqual(parse(legacy), parse(legacy), 'legacy keys remain stable');
+
+const refreshStart = page.indexOf('  const refreshThreadMessages = useCallback(');
+const refreshEnd = page.indexOf('  const handleFinishedTask =', refreshStart);
+const refreshSource = page.slice(refreshStart, refreshEnd);
+const bindRefresh = new Function(
+  'useCallback', 'runningRef', 'runCoordinator', 'snapshotCoordinator',
+  'snapshotGenerationRef', 'streamRevisionRef', 'fetch', 'messagesFromThread',
+  'threadIdRef', 'projectIdRef', 'setMessages', 'mergeSnapshot',
+  ts.transpile(refreshSource, { target: ts.ScriptTarget.ES2022 }) + ';return refreshThreadMessages;',
+);
+const runningRef = { current: false };
+const runCoordinator = { current: { turnId: 'old-turn' } };
+const streamRevisionRef = { current: 0 };
+let deliverSnapshot;
+const delayedResponse = new Promise(resolve => { deliverSnapshot = resolve; });
+let transcript = [];
+const refresh = bindRefresh(fn => fn, runningRef, runCoordinator,
+  { current: { run: (_key, work) => work() } }, { current: 0 }, streamRevisionRef,
+  () => delayedResponse, parse, { current: 'thread' }, { current: 'project' },
+  update => { transcript = update(transcript); }, mergeSnapshot);
+
+const recovery = refresh('thread', 'project', true, false);
+runningRef.current = true;
+runCoordinator.current.turnId = 'new-turn';
+streamRevisionRef.current++;
+const delta = { turnId: 'new-turn', itemId: 'answer', text: '新回复' };
+transcript = applyAgentText(transcript, delta);
+deliverSnapshot({ ok: true, json: async () => ({
+  thread: { turns: [{ id: 'new-turn', status: 'inProgress',
+    items: [{ id: 'answer', type: 'agentMessage', text: '新' }] }] },
+}) });
+assert.equal(await recovery, true, 'a forced refresh can still recover after live events');
+transcript = applyAgentText(transcript, { ...delta, text: '仍在继续' });
+assert.equal(transcript[0].text, '新回复仍在继续', 'a previous turn refresh leaves the new reply streaming');

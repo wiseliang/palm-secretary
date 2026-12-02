@@ -61,17 +61,58 @@ def directory(root, workdir):
     return current
 
 
-def git(root, *args, allowed=(0,), file_limit=None, output=subprocess.PIPE):
+def git(root, *args, allowed=(0,), file_limit=None, output=subprocess.PIPE, input_data=None):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
                GIT_OPTIONAL_LOCKS="0")
     limit = ["/usr/bin/prlimit", f"--fsize={file_limit}", "--"] if file_limit else []
     result = subprocess.run([*limit, "/usr/bin/git", "-C", str(root), "-c", f"safe.directory={root}",
                              "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
-                            env=env, stdout=output, stderr=subprocess.PIPE, timeout=22)
+                            env=env, input=input_data, stdout=output, stderr=subprocess.PIPE, timeout=22)
     if result.returncode not in allowed:
         raise HandoffError("Git 无法核对或恢复这个版本。请先检查仓库状态。")
     return result.stdout, result.returncode
+
+
+def git_batch_sizes(root, objects):
+    unique = list(dict.fromkeys(objects))
+    if not unique:
+        return {}
+    payload = ("\n".join(unique) + "\n").encode("ascii")
+    out, _ = git(root, "cat-file", "--batch-check=%(objectname) %(objectsize)", input_data=payload)
+    sizes = {}
+    for line in out.decode("ascii", "strict").splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) != 2 or not parts[1].isdigit():
+            raise HandoffError("Git 对象大小检查失败。")
+        sizes[parts[0]] = int(parts[1])
+    return sizes
+
+
+def git_batch_blobs(root, objects):
+    unique = list(dict.fromkeys(objects))
+    if not unique:
+        return {}
+    payload = ("\n".join(unique) + "\n").encode("ascii")
+    out, _ = git(root, "cat-file", "--batch", input_data=payload)
+    blobs = {}
+    pos = 0
+    end = len(out)
+    for obj in unique:
+        nl = out.find(b"\n", pos)
+        if nl == -1:
+            raise HandoffError("Git 批量读取对象失败。")
+        header = out[pos:nl].decode("ascii", "strict").split(" ")
+        if len(header) < 3 or header[1] != "blob" or not header[2].isdigit():
+            raise HandoffError("Git 批量读取对象类型异常。")
+        size = int(header[2])
+        start = nl + 1
+        finish = start + size
+        if finish > end:
+            raise HandoffError("Git 对象数据被截断。")
+        blobs[obj] = out[start:finish]
+        pos = finish + 1
+    return blobs
 
 
 def git_files(root, project_root, selection):
@@ -223,6 +264,9 @@ def snapshot(root, workdir=None, include_data=False, selection=None, excluded=No
     maximum = 128 * 1024 ** 2 if target else MAX_BYTES
     total = 0
 
+    blob_sizes = {}
+    blob_data = {}
+
     def add(section, name, source=None, executable=None, obj=None):
         nonlocal total
         key = f"{section}/{name}"
@@ -230,7 +274,7 @@ def snapshot(root, workdir=None, include_data=False, selection=None, excluded=No
         if key in excluded_paths:
             return
         if inventory:
-            size = int(git(cwd, "cat-file", "-s", obj)[0]) if obj is not None else source.lstat().st_size
+            size = blob_sizes[obj] if obj in blob_sizes else (int(git(cwd, "cat-file", "-s", obj)[0]) if obj is not None else source.lstat().st_size)
             items[key] = {"path": key, "size": size, "locked": section == "work" and repository is not None}
             if len(items) > MAX_INVENTORY:
                 raise HandoffError("候选文件超过 1200 项，请先缩小项目范围。")
@@ -240,9 +284,11 @@ def snapshot(root, workdir=None, include_data=False, selection=None, excluded=No
         if obj is None:
             data, mode = read_project_file(root, source, maximum - total)
         else:
-            if int(git(cwd, "cat-file", "-s", obj)[0]) > maximum - total:
+            obj_size = blob_sizes[obj] if obj in blob_sizes else int(git(cwd, "cat-file", "-s", obj)[0])
+            if obj_size > maximum - total:
                 raise HandoffError("本次接替超过 32 MiB 上限。")
-            data, mode = git(cwd, "cat-file", "blob", obj)[0], False
+            data = blob_data[obj] if obj in blob_data else git(cwd, "cat-file", "blob", obj)[0]
+            mode = False
         total += len(data)
         files[key] = {"size": len(data), "hash": hashlib.sha256(data).hexdigest(),
                       "executable": mode if executable is None else executable}
@@ -292,6 +338,16 @@ def snapshot(root, workdir=None, include_data=False, selection=None, excluded=No
         chosen = set() if inventory else set(dirty) if selection == "all" else {name.removeprefix("work/") for name in selection}
         if not chosen <= dirty.keys():
             raise HandoffError("所选改动已变化，请重新读取未提交文件。")
+        committed_objs = [
+            committed[name][0]
+            for name in sorted(committed.keys() - chosen)
+            if f"work/{name}" not in excluded_paths
+        ]
+        if committed_objs:
+            blob_sizes.update(git_batch_sizes(cwd, committed_objs))
+            if not inventory:
+                if sum(blob_sizes[obj] for obj in committed_objs) <= maximum - total:
+                    blob_data.update(git_batch_blobs(cwd, committed_objs))
         for name in sorted(committed.keys() | chosen):
             if name in chosen:
                 if dirty[name] != "delete":

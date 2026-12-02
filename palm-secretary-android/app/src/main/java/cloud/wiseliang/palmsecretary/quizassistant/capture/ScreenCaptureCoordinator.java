@@ -79,6 +79,10 @@ public final class ScreenCaptureCoordinator {
         long started=android.os.SystemClock.elapsedRealtime();
         capture.capture(windowId,new AccessibilityScreenshotCapture.Callback() {
             @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
+                if (Build.VERSION.SDK_INT < 30) {
+                    finishFailure(callback, "当前 Android 版本暂不支持图像识别，可继续使用文字题解析。");
+                    return;
+                }
                 long screenshotMs=android.os.SystemClock.elapsedRealtime()-started;
                 HardwareBuffer buffer=result.getHardwareBuffer();
                 Bitmap hardware=null,software=null;

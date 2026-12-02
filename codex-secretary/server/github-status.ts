@@ -238,7 +238,17 @@ export async function enrichDevelopmentResultWithGithub(
       fetchedAt,
     };
   }
-  statusCache.set(cacheKey, { value: github, expiresAt: Date.now() + cacheLifetime(github) });
+  const now = Date.now();
+  if (statusCache.size >= 128) {
+    for (const [key, entry] of statusCache) {
+      if (entry.expiresAt <= now) statusCache.delete(key);
+    }
+    if (statusCache.size >= 256) {
+      const oldest = statusCache.keys().next().value;
+      if (oldest !== undefined) statusCache.delete(oldest);
+    }
+  }
+  statusCache.set(cacheKey, { value: github, expiresAt: now + cacheLifetime(github) });
   return { ...result, github };
 }
 

@@ -22,6 +22,11 @@ export function registerQuizRoutes(app: FastifyInstance, authorize: Authorize,
   const consumeRate = (request: FastifyRequest) => {
     const session = createHash('sha256').update(request.cookies.palm_session ?? 'authenticated').digest('hex');
     const now = Date.now();
+    if (rates.size > 64) {
+      for (const [key, entry] of rates) {
+        if (entry.resetAt <= now) rates.delete(key);
+      }
+    }
     const current = rates.get(session);
     const rate = current && current.resetAt > now ? current : { count: 0, resetAt: now + 60_000 };
     if (rate.count >= 6) return false;

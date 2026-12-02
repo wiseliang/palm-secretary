@@ -58,11 +58,34 @@ function cleanJson(text: string): unknown {
 
 export class QuizAnalyzer implements QuizAnalyzerLike {
   private readonly bridge = new CodexBridge();
+  private inFlight = 0;
+  private idleTimer: NodeJS.Timeout | undefined;
+  private readonly idleCloseMs = 10 * 60_000;
 
   constructor(private readonly selectModel: () => Promise<ModelSelection>) {}
 
-  async warm(): Promise<void> { await this.bridge.ready(); }
-  async close(): Promise<void> { await this.bridge.close(); }
+  async warm(): Promise<void> { await this.bridge.ready(); this.scheduleIdleClose(); }
+  async close(): Promise<void> {
+    this.clearIdleTimer();
+    await this.bridge.close();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.clearIdleTimer();
+    if (this.inFlight > 0) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.inFlight === 0) void this.bridge.close().catch(() => undefined);
+    }, this.idleCloseMs);
+    this.idleTimer.unref();
+  }
 
   async analyze(request: QuizAnalysisRequest): Promise<QuizAnalysisOutcome> {
     return this.analyzeInternal(request);
@@ -73,6 +96,17 @@ export class QuizAnalyzer implements QuizAnalyzerLike {
   }
 
   private async analyzeInternal(request: QuizAnalysisInput, imagePath?: string): Promise<QuizAnalysisOutcome> {
+    this.inFlight += 1;
+    this.clearIdleTimer();
+    try {
+      return await this.runAnalyzeInternal(request, imagePath);
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      this.scheduleIdleClose();
+    }
+  }
+
+  private async runAnalyzeInternal(request: QuizAnalysisInput, imagePath?: string): Promise<QuizAnalysisOutcome> {
     const metrics: QuizAnalysisMetrics = {
       bridgeAcquireMs: 0, threadCreateMs: 0, promptPrepareMs: 0, modelTurnMs: 0,
       finalModelEventMs: 0, outputParseMs: 0, repairMs: 0, repair: false,
@@ -173,17 +207,22 @@ export class QuizAnalyzer implements QuizAnalyzerLike {
     const promptPrepareMs = Date.now() - promptStarted;
     const modelStarted = Date.now();
     const completion = this.waitForCompletion(threadId, visual ? 40_000 : 25_000, modelStarted);
-    const turn = await this.bridge.call('turn/start', {
-      threadId,
-      input: [{ type: 'text', text: prompt }, ...(imagePath ? [{ type: 'localImage', path: imagePath, detail: 'auto' }] : [])],
-      cwd: config.workspace,
-      model: selection.model,
-      effort: selection.effort,
-      approvalPolicy: 'never',
-      sandboxPolicy: { type: 'readOnly' },
-    }, 10_000) as { turn?: { id?: string } };
-    if (!turn.turn?.id) throw new QuizAnalyzerError('MODEL_ERROR', '模型未接受解析请求');
-    const eventTiming = await completion;
+    let eventTiming: { firstModelEventMs?: number; finalModelEventMs: number };
+    try {
+      const turn = await this.bridge.call('turn/start', {
+        threadId,
+        input: [{ type: 'text', text: prompt }, ...(imagePath ? [{ type: 'localImage', path: imagePath, detail: 'auto' }] : [])],
+        cwd: config.workspace,
+        model: selection.model,
+        effort: selection.effort,
+        approvalPolicy: 'never',
+        sandboxPolicy: { type: 'readOnly' },
+      }, 10_000) as { turn?: { id?: string } };
+      if (!turn.turn?.id) throw new QuizAnalyzerError('MODEL_ERROR', '模型未接受解析请求');
+      eventTiming = await completion.promise;
+    } finally {
+      completion.cancel();
+    }
     const history = await this.bridge.call('thread/read', { threadId, includeTurns: true }, 5_000);
     const turns = record(record(history)?.thread)?.turns;
     if (!Array.isArray(turns)) throw new QuizAnalyzerError('MODEL_ERROR', '模型结果不可用');
@@ -204,19 +243,35 @@ export class QuizAnalyzer implements QuizAnalyzerLike {
     throw new QuizAnalyzerError('MODEL_ERROR', '模型没有返回解析内容');
   }
 
-  private waitForCompletion(threadId: string, timeoutMs: number, startedAt: number): Promise<{
-    firstModelEventMs?: number; finalModelEventMs: number;
-  }> {
-    return new Promise((resolve, reject) => {
-      let firstModelEventMs: number | undefined;
-      const finish = (error?: Error) => {
+  private waitForCompletion(threadId: string, timeoutMs: number, startedAt: number): {
+    promise: Promise<{ firstModelEventMs?: number; finalModelEventMs: number }>;
+    cancel: () => void;
+  } {
+    let settled = false;
+    let firstModelEventMs: number | undefined;
+    let cleanup = () => {};
+    const promise = new Promise<{ firstModelEventMs?: number; finalModelEventMs: number }>((resolve, reject) => {
+      const emitter = this.bridge as EventEmitter;
+      const detach = () => {
         clearTimeout(timer);
-        (this.bridge as EventEmitter).off('message', listener);
+        emitter.off('message', listener);
+        emitter.off('offline', onOffline);
+      };
+      cleanup = () => {
+        if (settled) return;
+        settled = true;
+        detach();
+      };
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        detach();
         if (error) reject(error); else resolve({
           firstModelEventMs,
           finalModelEventMs: Date.now() - startedAt,
         });
       };
+      const onOffline = () => finish(new QuizAnalyzerError('MODEL_ERROR', '模型服务已断开'));
       const listener = (message: JsonRecord) => {
         const params = record(message.params);
         if (params?.threadId !== threadId) return;
@@ -230,7 +285,12 @@ export class QuizAnalyzer implements QuizAnalyzerLike {
         }
       };
       const timer = setTimeout(() => finish(new QuizAnalyzerError('MODEL_ERROR', '模型解析超时')), timeoutMs);
-      (this.bridge as EventEmitter).on('message', listener);
+      emitter.on('message', listener);
+      emitter.on('offline', onOffline);
     });
+    // Mark early rejections (e.g. bridge offline while turn/start is in flight)
+    // as handled so Node does not abort before runTurn reaches `await completion.promise`.
+    void promise.catch(() => undefined);
+    return { promise, cancel: cleanup };
   }
 }

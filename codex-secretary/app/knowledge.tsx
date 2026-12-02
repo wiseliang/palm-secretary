@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { ArrowClockwise, ArrowLeft, ArrowUpRight, BookOpen, CaretRight, Check, Copy, FileText, FolderOpen, List, MagnifyingGlass, X } from '@phosphor-icons/react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -8,6 +8,8 @@ import { slug } from 'github-slugger';
 import { remarkKnowledge } from './knowledge-markdown';
 import { REFERENCE_LIMIT, type KnowledgeReference } from './knowledge-reference';
 import KnowledgeReferenceDialog from './knowledge-reference-dialog';
+
+const KNOWLEDGE_PLUGINS = [remarkGfm, remarkKnowledge];
 
 type Note = { path: string; title: string; modifiedAt: string; tags: string[]; excerpt: string; body?: string };
 type Index = { notes: Note[]; total: number; checkedAt: string; warnings: string[] };
@@ -201,6 +203,7 @@ export default function Knowledge({ onReference, referenceTarget, replacingRefer
   const activeNote = note?.path === selected ? note : undefined;
   const searching = Boolean(query.trim());
   const shown = searching ? results : index?.notes;
+  const directoryTree = useMemo(() => index ? treeOf(index.notes) : undefined, [index]);
   return <section className="kb" aria-label="知识库">
     <header className="kb-header">
       <div className="kb-heading"><BookOpen size={25} /><h2>知识库</h2><span>{index ? `${index.total} 篇笔记` : '你的 Obsidian 笔记'}</span></div>
@@ -217,7 +220,7 @@ export default function Knowledge({ onReference, referenceTarget, replacingRefer
           <p>{searchError || (shown ? `找到 ${shown.length} 篇笔记` : '正在搜索…')}</p>
           {shown?.map(item => <button key={item.path} onClick={() => openNote(item.path)} className={item.path === selected ? 'selected' : ''}><strong>{item.title}</strong><small>{item.path}</small><span>{item.excerpt}</span></button>)}
           {shown?.length === 0 && <p>换个关键词试试，也可以搜索笔记中的一句话。</p>}
-        </div> : index ? <Directory branch={treeOf(index.notes)} selected={selected} onOpen={openNote} /> : <p className="kb-muted">{error ? '目录暂不可用' : '正在读取目录…'}</p>}
+        </div> : directoryTree ? <Directory branch={directoryTree} selected={selected} onOpen={openNote} /> : <p className="kb-muted">{error ? '目录暂不可用' : '正在读取目录…'}</p>}
         <div className="kb-sidebar-foot">内容来自 Obsidian{index && <small>上次检查 {new Date(index.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</small>}</div>
       </aside>
       <div className="kb-reading">
@@ -227,7 +230,7 @@ export default function Knowledge({ onReference, referenceTarget, replacingRefer
           {noteError ? <div className="kb-empty" role="alert"><FileText size={32} /><h3>这篇笔记暂时无法打开</h3><p>{noteError}</p><button onClick={() => setReload(v => v + 1)}>重新读取</button></div> : reading || !activeNote ? <div className="kb-skeleton" role="status" aria-label="正在打开笔记"><i /><i /><i /><i /></div> : <div className="kb-article-layout">
             <article ref={article} className="kb-article">
               <header className="kb-article-header"><p>{selected.split('/').slice(0, -1).join(' / ') || '全部笔记'}</p><h1 id={`kb-${slug(activeNote.title)}`}>{activeNote.title}</h1><div><time dateTime={activeNote.modifiedAt}>{date(activeNote.modifiedAt)}更新</time>{activeNote.tags.map(tag => <span key={tag}>#{tag.replace(/^#/, '')}</span>)}</div></header>
-              <div className="kb-prose"><Markdown remarkPlugins={[remarkGfm, remarkKnowledge]} skipHtml urlTransform={url => /^kb-(note|image):/.test(url) ? url : defaultUrlTransform(url)} components={components}>{(activeNote.body || '').replace(/^#\s+([^\n]+)\r?\n/, (match, title: string) => title.trim() === activeNote.title ? '' : match) || '*这篇笔记还没有正文。*'}</Markdown></div>
+              <div className="kb-prose"><Markdown remarkPlugins={KNOWLEDGE_PLUGINS} skipHtml urlTransform={url => /^kb-(note|image):/.test(url) ? url : defaultUrlTransform(url)} components={components}>{(activeNote.body || '').replace(/^#\s+([^\n]+)\r?\n/, (match, title: string) => title.trim() === activeNote.title ? '' : match) || '*这篇笔记还没有正文。*'}</Markdown></div>
             </article>
             {headings.length > 1 && <nav className="kb-outline" aria-label="文章目录"><strong>本篇目录</strong>{headings.map(heading => <a key={heading.id} href={`#${heading.id}`} className={heading.level > 2 ? 'nested' : ''}>{heading.label}</a>)}</nav>}
           </div>}

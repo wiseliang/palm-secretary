@@ -299,7 +299,19 @@ def main():
                                    ("7"*32,chat,"queued after restart","queued",2))
                 fixture_db.execute("INSERT INTO turns (id,chat_id,prompt,status,created,reply) VALUES (?,?,?,?,?,?)",
                                    ("a"*32,chat,"previous rejection","completed",3,REGION_WARNING))
+            recovery_root = work / ".palm-handoff-recovery"
+            recovery_root.mkdir(parents=True, exist_ok=True)
+            recovery_slots = []
+            old_ts = time.time() - 30 * 86400
+            for index in range(8):
+                slot = recovery_root / f"slot-{index}"
+                slot.mkdir()
+                (slot / "marker.txt").write_text(f"keep-{index}", encoding="utf-8")
+                if index < 3:
+                    os.utime(slot, (old_ts, old_ts))
+                recovery_slots.append(slot)
             process = start_server()
+            assert all((slot / "marker.txt").exists() for slot in recovery_slots), "Handoff recovery points must never be pruned on startup"
             check = request("GET","state")
             assert check["reviewCount"]==1 and check["queued"]==1 and not check["active"]
             assert check["uploads"][0]["received"] == part_size

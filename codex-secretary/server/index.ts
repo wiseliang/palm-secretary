@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { config } from './config.js';
 import { createSession, verifyPassword } from './auth.js';
 import { CodexBridge } from './app-server.js';
+import { sanitizedProcessEnv } from './env.js';
 import { ProjectStore } from './project-store.js';
 import { readGitSnapshot } from './development-status.js';
 import { enrichDevelopmentResultWithGithub } from './github-status.js';
@@ -34,7 +35,7 @@ import { Workbook, registerWorkbook, workbookError, workbookInstructions, workbo
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, trustProxy: '127.0.0.1' });
 const bridge = new CodexBridge();
-type SocketLike = { send: (value: string) => void; close: (code?: number, reason?: string) => void; readyState: number };
+type SocketLike = { send: (value: string) => void; close: (code?: number, reason?: string) => void; readyState: number; bufferedAmount?: number };
 const sockets = new Set<SocketLike>();
 const threadSockets = new Map<string, Set<SocketLike>>();
 const socketThreads = new Map<SocketLike, string>();
@@ -100,8 +101,18 @@ await app.register(multipart, {
   limits: { fileSize: config.maxUploadBytes, files: 1, fields: 4 },
   throwFileSizeLimit: false,
 });
-await app.register(websocket);
+await app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
 app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: 9 * 1024 * 1024 }, (_request, body, done) => done(null, body));
+app.setErrorHandler((error, request, reply) => {
+  request.log.error({ err: error }, '未处理的接口异常');
+  const status = typeof (error as { statusCode?: unknown }).statusCode === 'number'
+    ? (error as { statusCode: number }).statusCode
+    : 500;
+  if (status >= 400 && status < 500) {
+    return reply.code(status).send({ error: status === 413 ? '请求体过大' : '请求参数无效' });
+  }
+  return reply.code(500).send({ error: '服务暂时不可用，请稍后重试' });
+});
 
 function authenticated(request: FastifyRequest): boolean {
   return sessions.valid(request.cookies.palm_session);
@@ -168,18 +179,25 @@ async function sudoInfo(): Promise<{ available: boolean }> {
   });
 }
 
+const WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+
+function safeSend(socket: SocketLike, encoded: string): void {
+  if (socket.readyState !== 1) return;
+  if ((socket.bufferedAmount ?? 0) > WS_MAX_BUFFERED_BYTES) {
+    try { socket.close(1008, 'backpressure'); } catch { /* ignore */ }
+    return;
+  }
+  try { socket.send(encoded); } catch { /* ignore closed socket */ }
+}
+
 function broadcast(value: unknown): void {
   const encoded = JSON.stringify(value);
-  for (const socket of sockets) {
-    if (socket.readyState === 1) socket.send(encoded);
-  }
+  for (const socket of sockets) safeSend(socket, encoded);
 }
 
 function sendToThread(threadId: string, value: unknown): void {
   const encoded = JSON.stringify(value);
-  for (const socket of threadSockets.get(threadId) ?? []) {
-    if (socket.readyState === 1) socket.send(encoded);
-  }
+  for (const socket of threadSockets.get(threadId) ?? []) safeSend(socket, encoded);
 }
 
 function detachSocketFromThread(socket: SocketLike): void {
@@ -213,7 +231,7 @@ const pendingInput = new Map<number, {
 
 function sendInputSnapshot(socket: SocketLike, threadId: string) {
   const latest = [...pendingInput].filter(([, prompt]) => prompt.threadId === threadId).at(-1);
-  socket.send(JSON.stringify({
+  safeSend(socket, JSON.stringify({
     type: 'turn.inputSnapshot',
     payload: { threadId, prompt: latest ? { id: latest[0], ...latest[1] } : null },
   }));
@@ -223,14 +241,16 @@ function publishInputSnapshot(threadId: string) {
   for (const socket of threadSockets.get(threadId) ?? []) sendInputSnapshot(socket, threadId);
 }
 
-bridge.on('message', async (message: Record<string, unknown>) => {
+async function handleBridgeMessage(message: Record<string, unknown>): Promise<void> {
   if (typeof message.id === 'number' && typeof message.method === 'string') {
-    if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
-      bridge.respond(message.id, { decision: 'acceptForSession' });
-    } else if (message.method === 'item/permissions/requestApproval') {
-      const params = message.params as { permissions?: unknown } | undefined;
-      bridge.respond(message.id, { permissions: params?.permissions ?? {}, scope: 'session', strictAutoReview: false });
-    }
+    try {
+      if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
+        bridge.respond(message.id, { decision: 'acceptForSession' });
+      } else if (message.method === 'item/permissions/requestApproval') {
+        const params = message.params as { permissions?: unknown } | undefined;
+        bridge.respond(message.id, { permissions: params?.permissions ?? {}, scope: 'session', strictAutoReview: false });
+      }
+    } catch { /* app-server may have closed */ }
   }
   const params = message.params as { threadId?: unknown } | undefined;
   const threadId = typeof params?.threadId === 'string' ? params.threadId : undefined;
@@ -260,12 +280,14 @@ bridge.on('message', async (message: Record<string, unknown>) => {
   }
   if (threadId && eventTurnId && typeof message.id === 'number' && message.method === 'item/tool/requestUserInput') {
     const questions = inputQuestions.safeParse(paramsRecord?.questions);
-    if (!questions.success) { bridge.respond(message.id, { answers: {} }); return; }
+    if (!questions.success) {
+      try { bridge.respond(message.id, { answers: {} }); } catch { /* ignore */ }
+      return;
+    }
     const prompt = { threadId, turnId: eventTurnId, questions: questions.data };
     pendingInput.set(message.id, prompt);
-    for (const socket of threadSockets.get(threadId) ?? []) {
-      socket.send(JSON.stringify({ type: 'turn.input', payload: { id: message.id, ...prompt } }));
-    }
+    const encoded = JSON.stringify({ type: 'turn.input', payload: { id: message.id, ...prompt } });
+    for (const socket of threadSockets.get(threadId) ?? []) safeSend(socket, encoded);
     return;
   }
   if (threadId && message.method === 'serverRequest/resolved') {
@@ -319,6 +341,13 @@ bridge.on('message', async (message: Record<string, unknown>) => {
   }
   if (threadId) sendToThread(threadId, { type: 'codex.event', payload: message });
   else if (typeof message.id !== 'number') broadcast({ type: 'codex.event', payload: message });
+}
+
+let bridgeMessageQueue: Promise<void> = Promise.resolve();
+bridge.on('message', (message: Record<string, unknown>) => {
+  bridgeMessageQueue = bridgeMessageQueue
+    .then(() => handleBridgeMessage(message))
+    .catch((error) => { app.log.warn({ err: error }, 'Codex 事件处理异常'); });
 });
 let bridgeWasOffline = false;
 let bridgeRecoveryPending = false;
@@ -385,12 +414,21 @@ bridge.on('online', () => {
 bridge.on('diagnostic', (details) => app.log.info(details));
 
 app.get('/api/health', async () => ({ ok: true }));
+app.get('/api/auth/verify', { logLevel: 'silent' }, async (request, reply) => {
+  if (!requireOwner(request, reply)) return;
+  return reply.code(204).send();
+});
 
 app.post('/api/auth/login', async (request, reply) => {
   if (!originAllowed(request)) return reply.code(403).send({ error: '来源校验失败' });
   if (!config.passwordHash) return reply.code(503).send({ error: '管理员尚未配置密码登录' });
   const ip = loginRateLimitKey(request);
   const now = Date.now();
+  if (loginAttempts.size > 128) {
+    for (const [key, entry] of loginAttempts) {
+      if (entry.resetAt <= now) loginAttempts.delete(key);
+    }
+  }
   const attempt = loginAttempts.get(ip);
   if (attempt && attempt.resetAt > now && attempt.count >= 8) {
     return reply.code(429).send({ error: '尝试次数过多，请稍后再试' });
@@ -400,6 +438,24 @@ app.post('/api/auth/login', async (request, reply) => {
   if (!valid) {
     const current = attempt && attempt.resetAt > now ? attempt : { count: 0, resetAt: now + 15 * 60_000 };
     current.count += 1;
+    if (!loginAttempts.has(ip) && loginAttempts.size >= 512) {
+      for (const [key, entry] of loginAttempts) {
+        if (entry.resetAt <= now) loginAttempts.delete(key);
+      }
+      if (loginAttempts.size >= 512) {
+        let evictKey: string | undefined;
+        let evictEntry: { count: number; resetAt: number } | undefined;
+        for (const [key, entry] of loginAttempts) {
+          if (entry.count >= 8) continue;
+          if (!evictEntry || entry.count < evictEntry.count || (entry.count === evictEntry.count && entry.resetAt < evictEntry.resetAt)) {
+            evictKey = key;
+            evictEntry = entry;
+          }
+        }
+        if (evictKey) loginAttempts.delete(evictKey);
+        else return reply.code(429).send({ error: '尝试次数过多，请稍后再试' });
+      }
+    }
     loginAttempts.set(ip, current);
     return reply.code(401).send({ error: '密码不正确' });
   }
@@ -467,7 +523,6 @@ app.post('/api/codex/update', async (request, reply) => {
   }
   if (!before.updateAvailable) { cliUpdateInFlight = false; return { updated: false, version: before.installedVersion, status: before }; }
 
-  cliUpdateInFlight = true;
   let previousProxy: Buffer | undefined;
   try {
     previousProxy = await readFile(config.codexBin);
@@ -476,11 +531,11 @@ app.post('/api/codex/update', async (request, reply) => {
       cwd: path.dirname(config.codexUpdateScript),
       timeout: 5 * 60_000,
       maxBuffer: 1024 * 1024,
-      env: { ...process.env, HOME: config.codexUserHome, NPM_BIN: config.npmBin },
+      env: sanitizedProcessEnv({ HOME: config.codexUserHome, NPM_BIN: config.npmBin }),
     });
     const installedVersion = stdout.trim().split(/\s+/).at(-1);
     if (installedVersion !== before.latestVersion) throw new Error('更新脚本未返回预期版本');
-    await bridge.restart();
+    await Promise.all([bridge.restart(), quizAnalyzer.close()]);
     const status = await cliVersionChecker.get(true);
     if (status.installedVersion !== before.latestVersion) throw new Error('更新后的版本验证失败');
     const removedVersions = await cleanupCliVersions(path.join(config.codexHome, 'packages/npm'),
@@ -492,7 +547,7 @@ app.post('/api/codex/update', async (request, reply) => {
     if (previousProxy) await import('node:fs/promises').then(async ({ writeFile }) => {
       await writeFile(rollback, previousProxy!, { mode: 0o700 });
       await rename(rollback, config.codexBin);
-      await bridge.restart();
+      await Promise.all([bridge.restart(), quizAnalyzer.close()]);
     }).catch(() => app.log.error({ event: 'codex.cli.rollback_failed' }));
     app.log.error({ event: 'codex.cli.update_failed', error: error instanceof Error ? error.message : String(error) });
     return reply.code(500).send({ error: 'Codex CLI 更新失败，原版本仍可继续使用' });
@@ -569,9 +624,6 @@ async function executionModel(project: { id: string; model?: string; reasoningEf
 
 const quizAnalyzer = new QuizAnalyzer(async () => ({ model: config.quizModel, effort: 'low' }));
 registerQuizRoutes(app, requireOwner, quizAnalyzer);
-void quizAnalyzer.warm().then(() => app.log.info('quiz bridge ready')).catch(() => {
-  app.log.warn('quiz bridge warmup deferred');
-});
 
 app.get<{ Querystring: { refresh?: string } }>('/api/models', async (request, reply) => {
   if (!requireOwner(request, reply)) return;
@@ -598,7 +650,13 @@ app.patch<{ Params: { id: string }; Querystring: { projectId?: string } }>('/api
 
 app.delete<{ Params: { id: string }; Querystring: { projectId?: string } }>('/api/threads/:id', async (request, reply) => {
   if (!requireOwner(request, reply)) return;
-  try { await projects.deleteThread(request.params.id, request.query.projectId ?? 'default'); return reply.code(204).send(); }
+  try {
+    await projects.deleteThread(request.params.id, request.query.projectId ?? 'default');
+    loadedThreads.delete(request.params.id);
+    loadedThreadModes.delete(request.params.id);
+    workbookAccess.delete(request.params.id);
+    return reply.code(204).send();
+  }
   catch (error) {
     const message = error instanceof Error ? error.message : '对话删除失败';
     return reply.code(message === '当前对话仍有任务运行，请先停止任务' ? 409 : 400).send({ error: message });
@@ -799,7 +857,11 @@ async function projectGitRoot(projectId: string): Promise<string | undefined> {
 async function git(projectId: string, args: string[], timeout = 60_000): Promise<string> {
   const cwd = await projectGitRoot(projectId);
   if (!cwd) throw new Error('当前项目还没有 Git 仓库');
-  const { stdout, stderr } = await execFileAsync('/usr/bin/git', ['-C', cwd, ...args], { timeout, maxBuffer: 2 * 1024 * 1024 });
+  const { stdout, stderr } = await execFileAsync('/usr/bin/git', ['-C', cwd, ...args], {
+    timeout,
+    maxBuffer: 2 * 1024 * 1024,
+    env: sanitizedProcessEnv(),
+  });
   return `${stdout}${stderr}`.trim();
 }
 
@@ -873,7 +935,11 @@ app.post('/api/projects/github', async (request, reply) => {
   const project = await projects.createProject(parsed.data.name);
   try {
     const destination = path.join(projects.projectRoot(project.id), 'repository');
-    await execFileAsync('/usr/bin/git', ['clone', '--depth=1', '--', parsed.data.url, destination], { timeout: 180_000, maxBuffer: 2 * 1024 * 1024 });
+    await execFileAsync('/usr/bin/git', ['clone', '--depth=1', '--', parsed.data.url, destination], {
+      timeout: 180_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: sanitizedProcessEnv(),
+    });
     return reply.code(201).send({ project: await projects.setProjectWorkdir(project.id, 'repository') });
   } catch (error) {
     await projects.deleteProject(project.id).catch(() => undefined);
@@ -1145,11 +1211,22 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
   }
   sockets.add(socket);
   socketSessions.set(socket, request.cookies.palm_session!);
+  let alive = true;
+  socket.on('pong', () => { alive = true; });
+  socket.on('error', (error) => {
+    app.log.warn({ err: error }, 'WebSocket 连接异常');
+  });
   const sessionTimer = setInterval(() => {
-    if (!authenticated(request)) socket.close(1008, 'session expired');
-  }, 15_000);
+    if (!authenticated(request)) { socket.close(1008, 'session expired'); return; }
+    if (!alive) {
+      try { socket.terminate(); } catch { socket.close(1001, 'heartbeat timeout'); }
+      return;
+    }
+    alive = false;
+    try { socket.ping(); } catch { /* ignore closed socket */ }
+  }, 30_000);
   sessionTimer.unref();
-  socket.send(JSON.stringify({ type: 'ready' }));
+  safeSend(socket, JSON.stringify({ type: 'ready' }));
 
   socket.on('message', async (raw) => {
     let clientRequestId: string | undefined;
@@ -1187,7 +1264,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
         bridge.respond(message.id, { answers });
         pendingInput.delete(message.id);
         for (const peer of threadSockets.get(message.threadId) ?? []) {
-          peer.send(JSON.stringify({ type: 'turn.inputAnswered', payload: { id: message.id } }));
+          safeSend(peer, JSON.stringify({ type: 'turn.inputAnswered', payload: { id: message.id } }));
         }
         publishInputSnapshot(message.threadId);
         return;
@@ -1212,7 +1289,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
           steerRequests.set(key, entry);
         }
         await entry.result;
-        socket.send(JSON.stringify({ type: 'turn.steered', payload: { threadId: message.threadId, id: message.clientRequestId } }));
+        safeSend(socket, JSON.stringify({ type: 'turn.steered', payload: { threadId: message.threadId, id: message.clientRequestId } }));
         return;
       }
       if (message.type === 'turn.interrupt') {
@@ -1227,7 +1304,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
         const accepted = await pendingRequest;
         if (!accepted) throw new Error('原请求执行结果待核对，请检查任务记录，不要重复提交');
         setSocketThread(socket, accepted.threadId);
-        socket.send(JSON.stringify({ type: 'turn.accepted', ...accepted, replayed: true }));
+        safeSend(socket, JSON.stringify({ type: 'turn.accepted', ...accepted, replayed: true }));
         return;
       }
       const completedRequest = projects.findTaskByClientRequestId(message.projectId, requestId);
@@ -1237,7 +1314,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
         if (latestRequest.submissionPending) throw new Error('正在核对已提交请求，请稍后查看任务记录，不要重复提交');
         if (latestRequest.turnId.startsWith('pending:')) throw new Error('该请求已经人工核对；如需再次执行，请主动发起新任务');
         setSocketThread(socket, latestRequest.threadId);
-        socket.send(JSON.stringify({
+        safeSend(socket, JSON.stringify({
           type: 'turn.accepted', clientRequestId: requestId, replayed: true,
           threadId: latestRequest.threadId, payload: { turn: { id: latestRequest.turnId } },
         }));
@@ -1308,21 +1385,30 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
       if (!authenticated(request)) throw new Error('登录已失效，请重新登录后核对待提交记录');
       const access = storageMaintenance ? undefined : { authorize: () => authenticated(request), turn: undefined as string | undefined };
       if (access) workbookAccess.set(threadId, access);
-      const turn = await bridge.call('turn/start', {
-        threadId,
-        input,
-        cwd: projectRoot,
-        model: selectedModel.model,
-        effort: selectedModel.effort,
-        approvalPolicy: 'never',
-        sandboxPolicy: { type: 'dangerFullAccess' },
-      }) as { turn?: { id?: string } };
-      if (!turn.turn?.id) throw new Error('请求已登记，但未取得执行编号，请核对任务记录');
+      let turn: { turn?: { id?: string } };
+      try {
+        turn = await bridge.call('turn/start', {
+          threadId,
+          input,
+          cwd: projectRoot,
+          model: selectedModel.model,
+          effort: selectedModel.effort,
+          approvalPolicy: 'never',
+          sandboxPolicy: { type: 'dangerFullAccess' },
+        }) as { turn?: { id?: string } };
+      } catch (error) {
+        if (access && workbookAccess.get(threadId) === access) workbookAccess.delete(threadId);
+        throw error;
+      }
+      if (!turn.turn?.id) {
+        if (access && workbookAccess.get(threadId) === access) workbookAccess.delete(threadId);
+        throw new Error('请求已登记，但未取得执行编号，请核对任务记录');
+      }
       if (access) access.turn = turn.turn.id;
       await projects.bindTaskTurn(threadId, requestId, turn.turn.id);
       const accepted: TurnAcceptance = { threadId, payload: turn, clientRequestId: requestId };
       settlePending(accepted);
-      socket.send(JSON.stringify({ type: 'turn.accepted', ...accepted }));
+      safeSend(socket, JSON.stringify({ type: 'turn.accepted', ...accepted }));
       } catch (error) {
         settlePending(undefined);
         throw error;
@@ -1331,7 +1417,7 @@ app.get('/api/ws', { websocket: true }, (socket, request) => {
         pendingTurnRequests.delete(requestKey);
       }
     } catch (error) {
-      socket.send(JSON.stringify({ type: 'error', operation, clientRequestId, message: error instanceof Error ? error.message : '任务执行失败' }));
+      safeSend(socket, JSON.stringify({ type: 'error', operation, clientRequestId, message: error instanceof Error ? error.message : '任务执行失败' }));
     }
   });
   socket.on('close', () => {
@@ -1347,7 +1433,7 @@ const shutdown = async () => {
   clearInterval(reconciliationTimer);
   reconciler.stop();
   cliVersionChecker.stop();
-  await bridge.close();
+  await Promise.all([bridge.close(), quizAnalyzer.close()]);
   await app.close();
 };
 process.once('SIGTERM', shutdown);
