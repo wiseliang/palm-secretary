@@ -3,16 +3,9 @@ import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { config } from './config.js';
+import { sanitizedProcessEnv } from './env.js';
 
 const packageVersion = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
-
-const SECRET_ENV_KEYS = ['WORKBOOK_STORAGE_SECRET', 'SESSION_SECRET', 'APP_PASSWORD_HASH'] as const;
-
-export function sanitizedProcessEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of SECRET_ENV_KEYS) delete env[key];
-  return extra ? { ...env, ...extra } : env;
-}
 
 type JsonRecord = Record<string, unknown>;
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };

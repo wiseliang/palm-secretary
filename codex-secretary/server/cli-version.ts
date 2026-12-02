@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { sanitizedProcessEnv } from './app-server.js';
+import { sanitizedProcessEnv } from './env.js';
 
 export type CliVersionStatus = {
   state: 'current' | 'update_available' | 'unavailable' | 'disabled';

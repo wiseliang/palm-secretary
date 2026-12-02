@@ -1445,7 +1445,7 @@ export default function Home() {
   const searchText = recordSearch.trim();
   const searchRequest = JSON.stringify([searchText, projectId, searchAllProjects, searchRevision]);
   const currentSearch = searchResponse?.request === searchRequest ? searchResponse : undefined;
-  const searchResults = currentSearch?.results ?? [];
+  const searchResults = useMemo(() => currentSearch?.results ?? [], [currentSearch]);
   const searching = searchText.length >= 2 && !currentSearch;
   const [gitOpen, setGitOpen] = useState(false);
   const [gitStatus, setGitStatus] = useState<GitStatus>();
