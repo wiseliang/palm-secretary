@@ -1561,6 +1561,7 @@ export default function Home() {
   const [uploading, setUploading] = useState(false);
   const [uploadFeedbacks, setUploadFeedbacks] = useState<UploadFeedback[]>([]);
   const socketRef = useRef<WebSocket | null>(null);
+  const lastSocketActivityRef = useRef(0);
   const focusedOnceRef = useRef<string | undefined>(undefined);
   const navigationGenerationRef = useRef(0);
   const snapshotGenerationRef = useRef(0);
@@ -1992,6 +1993,7 @@ export default function Home() {
       const encoded = encodeURIComponent(id);
       const response = await fetch(
         `/api/threads?projectId=${encoded}&archived=${archived ? "1" : "0"}`,
+        { cache: "no-store" },
       );
       const loadedThreads = response.ok
         ? ((await response.json()) as { threads: ProjectThread[] }).threads
@@ -2014,8 +2016,8 @@ export default function Home() {
       const runRevision = runCoordinator.current.revision;
       const encoded = encodeURIComponent(id);
       const [taskResponse, fileResponse] = await Promise.all([
-        fetch(`/api/tasks?projectId=${encoded}`),
-        fetch(`/api/files?projectId=${encoded}`),
+        fetch(`/api/tasks?projectId=${encoded}`, { cache: "no-store" }),
+        fetch(`/api/files?projectId=${encoded}`, { cache: "no-store" }),
       ]);
       let loadedTasks: ProjectTask[] = [];
       if (taskResponse.ok) {
@@ -2100,21 +2102,23 @@ export default function Home() {
       const revision = streamRevisionRef.current;
       const response = await fetch(
         `/api/threads/${encodeURIComponent(targetThreadId)}?projectId=${encodeURIComponent(targetProjectId)}&recent=1`,
+        { cache: "no-store" },
       ).catch(() => null);
       if (!response?.ok) return false;
       const restored = messagesFromThread(await response.json());
       if (
         generation !== snapshotGenerationRef.current ||
-        revision !== streamRevisionRef.current ||
+        (!force && revision !== streamRevisionRef.current) ||
+        (runningRef.current && !force) ||
         !restored.length ||
         threadIdRef.current !== targetThreadId ||
         projectIdRef.current !== targetProjectId
       )
         return false;
       setMessages((current) => {
-        if (generation !== snapshotGenerationRef.current || revision !== streamRevisionRef.current ||
+        if (generation !== snapshotGenerationRef.current || (!force && revision !== streamRevisionRef.current) ||
           targetThreadId !== threadIdRef.current || targetProjectId !== projectIdRef.current) return current;
-        // Healthy streams own active text. Recovery snapshots only merge when idle.
+        // Healthy streams own active text. Recovery snapshots only merge when idle or forced.
         if (runningRef.current && !force) return current;
         const synced = restored.map(item => ({ ...item, pending: !item.sealed && taskRunning &&
           item.role === "assistant" && item.turnId === restored.at(-1)?.turnId }));
@@ -2367,6 +2371,7 @@ export default function Home() {
           return;
         }
         reconnectAttemptRef.current = 0;
+        lastSocketActivityRef.current = Date.now();
         setConnection("已连接");
         const activeProjectId = projectIdRef.current;
         const steer = steerPending.current;
@@ -2384,7 +2389,7 @@ export default function Home() {
               threadId: threadIdRef.current,
             }),
           );
-          void refreshThreadMessages(threadIdRef.current, activeProjectId);
+          void refreshThreadMessages(threadIdRef.current, activeProjectId, true);
         }
         const storedPending = window.localStorage.getItem(
           `palm:pending-turn:${activeProjectId}`,
@@ -2439,6 +2444,7 @@ export default function Home() {
       };
       socket.onmessage = (event) => {
         if (disposed || socketRef.current !== socket) return;
+        lastSocketActivityRef.current = Date.now();
         let message: {
           type: string;
           threadId?: string;
@@ -2770,22 +2776,45 @@ export default function Home() {
   useEffect(() => {
     if (!authenticated || !projectId) return;
     let syncing = false;
+    let pendingResumeSync = false;
     let lastSync = 0;
     let resumeTimer: number | undefined;
-    const syncVisibleView = async () => {
-      if (document.visibilityState !== "visible") return;
-      if (syncing || Date.now() - lastSync < 1000) return;
+    const syncVisibleView = async (fromResume = false) => {
+      if (!fromResume && document.visibilityState !== "visible") return;
+      if (syncing) {
+        if (fromResume) pendingResumeSync = true;
+        return;
+      }
+      if (!fromResume && Date.now() - lastSync < 1000) return;
       syncing = true;
       lastSync = Date.now();
-      const socketState = socketRef.current?.readyState;
+      const socket = socketRef.current;
+      let socketState = socket?.readyState;
+      const silentMs = Date.now() - lastSocketActivityRef.current;
+      if (fromResume && socket && socketState === WebSocket.OPEN && silentMs > 45_000) {
+        // Mobile OS suspension can leave a half-open socket reporting OPEN; recycle it on resume.
+        try { socket.close(1000, "resume refresh"); } catch { /* ignore */ }
+        socketState = WebSocket.CLOSED;
+      }
       if (socketNeedsResumeReconnect(socketState)) {
         reconnectNowRef.current();
+      } else if (fromResume && socket && socketState === WebSocket.OPEN && threadIdRef.current) {
+        try {
+          socket.send(JSON.stringify({
+            type: "thread.subscribe",
+            projectId,
+            threadId: threadIdRef.current,
+          }));
+        } catch {
+          reconnectNowRef.current();
+        }
       }
       void loadDashboard();
       const activeThreadId = threadIdRef.current;
       try {
         const loadedTasks = await loadProjectData(projectId);
-        if (activeThreadId && (socketState !== WebSocket.OPEN || !runningRef.current)) {
+        const shouldRefreshThread = fromResume || socketState !== WebSocket.OPEN || !runningRef.current || silentMs > 15_000;
+        if (activeThreadId && shouldRefreshThread) {
           const taskStillRunning = loadedTasks.some(
             (task) =>
               task.threadId === activeThreadId && task.status === "running",
@@ -2801,13 +2830,17 @@ export default function Home() {
         // Retain the visible transcript; the next recovery tick retries.
       } finally {
         syncing = false;
+        if (pendingResumeSync) {
+          pendingResumeSync = false;
+          void syncVisibleView(true);
+        }
       }
     };
     const resumeVisibleView = () => {
       window.clearTimeout(resumeTimer);
       resumeTimer = window.setTimeout(() => {
         void recoverFinishedTasks();
-        void syncVisibleView();
+        void syncVisibleView(true);
       }, 200);
     };
     const onVisibilityChange = () => {
@@ -2818,7 +2851,7 @@ export default function Home() {
     window.addEventListener("online", resumeVisibleView);
     window.addEventListener("pageshow", resumeVisibleView);
     window.addEventListener("palm-resume", resumeVisibleView);
-    const timer = window.setInterval(syncVisibleView, 15_000);
+    const timer = window.setInterval(() => { void syncVisibleView(false); }, 15_000);
     const recoveryTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") void recoverFinishedTasks();
     }, 60_000);
