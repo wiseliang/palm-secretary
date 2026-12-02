@@ -165,7 +165,7 @@ def start_cli_update(version):
     with lock:
         if cli_job["state"] == "running":
             raise PublicError("Antigravity CLI 正在更新。", 409)
-        if running or login or conversation_checking or query("SELECT 1 FROM turns WHERE status='queued' LIMIT 1"):
+        if running or login or login_starting or probing or conversation_checking or query("SELECT 1 FROM turns WHERE status='queued' LIMIT 1"):
             raise PublicError("请等待任务、授权或测试结束后再更新。", 409)
         if not os.access(cli_update.BASE, os.W_OK):
             raise PublicError("此部署尚未启用网页 CLI 更新。", 503)
@@ -756,7 +756,7 @@ def record_failure(turn_id, code, uncertain=False, reply=None, details=None):
 def conversation_test(project_id):
     global conversation_checking, engine_result
     with lock:
-        if running or login or conversation_checking or cli_job["state"] == "running":
+        if running or login or login_starting or probing or conversation_checking or cli_job["state"] == "running":
             raise PublicError("请等当前任务、账号授权或对话测试结束后再试。", 409)
         selected = project(project_id)["model"] if project_id is not None else None
         conversation_checking = True
@@ -1385,6 +1385,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/antigravity/upload":
                 if self.headers.get_content_type() != "application/octet-stream":
                     raise PublicError("文件上传格式无效。", 415)
+                self.connection.settimeout(100)
                 result = save_upload(params.get("project"), params.get("name"), self.rfile, self.length())
                 return self.send_json(result, 201)
             body = self.body()
@@ -1588,22 +1589,9 @@ class HandoffHandler(Handler):
 
 
 def cleanup_stale_artifacts():
-    cutoff = time.time() - 7 * 86400
     with contextlib.suppress(OSError):
         for entry in WORK.iterdir():
             if entry.name.startswith(".dialog-check-") and entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry, ignore_errors=True)
-    recovery_root = WORK / ".palm-handoff-recovery"
-    if recovery_root.is_dir() and not recovery_root.is_symlink():
-        entries = []
-        with contextlib.suppress(OSError):
-            for entry in recovery_root.iterdir():
-                if entry.is_dir() and not entry.is_symlink():
-                    with contextlib.suppress(OSError):
-                        entries.append((entry.stat().st_mtime, entry))
-        entries.sort(key=lambda item: item[0], reverse=True)
-        for index, (mtime, entry) in enumerate(entries):
-            if index >= 5 or mtime < cutoff:
                 shutil.rmtree(entry, ignore_errors=True)
 
 
