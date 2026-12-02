@@ -1654,7 +1654,7 @@ export default function Home() {
       }
     }
     const developmentKey = [...developmentByTurn.entries()]
-      .map(([turnKey, task]) => `${turnKey}:${task.taskId}:${task.developmentResult.commit?.sha ?? ""}`)
+      .map(([turnKey, task]) => `${turnKey}:${task.taskId}:${task.developmentResult.git.commit?.sha ?? ""}`)
       .join("|");
     return { developmentByTurn, lastMessageByTurn, developmentKey };
   }, [messages, projectId, tasks]);
