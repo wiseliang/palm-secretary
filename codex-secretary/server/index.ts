@@ -428,7 +428,6 @@ app.post('/api/auth/login', async (request, reply) => {
     for (const [key, entry] of loginAttempts) {
       if (entry.resetAt <= now) loginAttempts.delete(key);
     }
-    if (loginAttempts.size > 512) loginAttempts.clear();
   }
   const attempt = loginAttempts.get(ip);
   if (attempt && attempt.resetAt > now && attempt.count >= 8) {
@@ -439,6 +438,24 @@ app.post('/api/auth/login', async (request, reply) => {
   if (!valid) {
     const current = attempt && attempt.resetAt > now ? attempt : { count: 0, resetAt: now + 15 * 60_000 };
     current.count += 1;
+    if (!loginAttempts.has(ip) && loginAttempts.size >= 512) {
+      for (const [key, entry] of loginAttempts) {
+        if (entry.resetAt <= now) loginAttempts.delete(key);
+      }
+      if (loginAttempts.size >= 512) {
+        let evictKey: string | undefined;
+        let evictEntry: { count: number; resetAt: number } | undefined;
+        for (const [key, entry] of loginAttempts) {
+          if (entry.count >= 8) continue;
+          if (!evictEntry || entry.count < evictEntry.count || (entry.count === evictEntry.count && entry.resetAt < evictEntry.resetAt)) {
+            evictKey = key;
+            evictEntry = entry;
+          }
+        }
+        if (evictKey) loginAttempts.delete(evictKey);
+        else return reply.code(429).send({ error: '尝试次数过多，请稍后再试' });
+      }
+    }
     loginAttempts.set(ip, current);
     return reply.code(401).send({ error: '密码不正确' });
   }

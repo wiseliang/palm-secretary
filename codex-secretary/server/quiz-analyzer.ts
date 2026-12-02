@@ -288,6 +288,9 @@ export class QuizAnalyzer implements QuizAnalyzerLike {
       emitter.on('message', listener);
       emitter.on('offline', onOffline);
     });
+    // Mark early rejections (e.g. bridge offline while turn/start is in flight)
+    // as handled so Node does not abort before runTurn reaches `await completion.promise`.
+    void promise.catch(() => undefined);
     return { promise, cancel: cleanup };
   }
 }
