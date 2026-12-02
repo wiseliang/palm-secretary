@@ -5,7 +5,7 @@ import {
   CopySimple, DotsThree, FolderOpen, Gauge, List, MagnifyingGlass, Paperclip, PencilSimple,
   Plus, ShieldCheck, SlidersHorizontal, Sparkle, Stop, Warning, X,
 } from '@phosphor-icons/react';
-import { memo, useEffect, useRef, useState, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
