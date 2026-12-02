@@ -58,6 +58,14 @@ async function inventory() {
   const rollback = entries.find((entry) => entry.path === pinned && entry.path !== current)
     ?? entries.find((entry) => entry.path !== current && entry.sizeBytes >= 100 * 1024 * 1024);
   const protectedNames = new Set([path.basename(current), rollback?.name].filter(Boolean));
+  const baseDir = path.dirname(currentLink);
+  for (const linkName of await readdir(baseDir).catch(() => [])) {
+    if (linkName !== 'web-current' && !/^web-\d+$/.test(linkName)) continue;
+    const resolvedLink = await realpath(path.join(baseDir, linkName)).catch(() => undefined);
+    if (resolvedLink && path.dirname(resolvedLink) === root) {
+      protectedNames.add(path.basename(resolvedLink));
+    }
+  }
   const candidates = entries.filter((entry) => !protectedNames.has(entry.name));
   const cli = await cliInventory();
   for (const item of candidates) item.category = 'releases';

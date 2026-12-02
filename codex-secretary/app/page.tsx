@@ -864,11 +864,37 @@ const MessageContent = memo(function MessageContent({
   return <div className="rich-message">{nodes}</div>;
 });
 
-const MessageRow = memo(function MessageRow({ message, projectId, files, focused, development, onNotice }: {
+type DevelopmentRemoteEntry = {
+  github?: DevelopmentResult["github"];
+  refreshing?: boolean;
+  error?: string;
+};
+
+const MessageRow = memo(function MessageRow({
+  message, projectId, files, focused, development, developmentTask, developmentRemote,
+  onReviewDevelopment, onRefreshDevelopment, onNotice,
+}: {
   message: ChatMessage; projectId: string; files: UploadedFile[]; focused: boolean;
-  development?: ReactNode; onNotice: (text: string) => void;
+  development?: ReactNode;
+  developmentTask?: DevelopmentTask;
+  developmentRemote?: DevelopmentRemoteEntry;
+  onReviewDevelopment?: () => void;
+  onRefreshDevelopment?: (task: DevelopmentTask) => void;
+  onNotice: (text: string) => void;
 }) {
   const display = message.role === 'user' ? splitKnowledgeReference(message.text) : { question: message.text };
+  const developmentNode = development ?? (developmentTask ? (
+    <DevelopmentResultCard
+      result={{
+        ...developmentTask.developmentResult,
+        github: developmentRemote?.github ?? developmentTask.developmentResult.github,
+      }}
+      onReview={() => onReviewDevelopment?.()}
+      refreshing={developmentRemote?.refreshing ?? false}
+      refreshError={developmentRemote?.error}
+      onRefresh={() => onRefreshDevelopment?.(developmentTask)}
+    />
+  ) : undefined);
   return (
                   <article
                     data-message-id={message.id}
@@ -938,7 +964,7 @@ const MessageRow = memo(function MessageRow({ message, projectId, files, focused
                           ))}
                         </div>
                       ) : null}
-                      {development}
+                      {developmentNode}
                       {message.pending && <i className="typing-dot" />}
                       {message.role === "assistant" &&
                         message.text &&
@@ -1612,7 +1638,7 @@ export default function Home() {
         : activeModel?.defaultReasoningEffort) ?? "";
   const projectRunningTask = tasks.find((task) => task.status === "running" || task.submissionPending);
   const projectBusy = running || Boolean(projectRunningTask);
-  const { developmentByTurn, lastMessageByTurn } = useMemo(() => {
+  const { developmentByTurn, lastMessageByTurn, developmentKey } = useMemo(() => {
     const lastMessageByTurn = new Map<string, string>();
     const developmentByTurn = new Map<string, DevelopmentTask>();
     for (const message of messages) {
@@ -1626,46 +1652,66 @@ export default function Home() {
         developmentByTurn.set(task.turnId, { ...task, developmentResult: task.developmentResult });
       }
     }
-    return { developmentByTurn, lastMessageByTurn };
+    const developmentKey = [...developmentByTurn.entries()]
+      .map(([turnKey, task]) => `${turnKey}:${task.taskId}:${task.updatedAt ?? ""}`)
+      .join("|");
+    return { developmentByTurn, lastMessageByTurn, developmentKey };
   }, [messages, projectId, tasks]);
-  const recentOutputs = files
-    .filter((file) => file.path.startsWith("outbox/"))
-    .slice(0, 3);
-  const recordQuery = recordSearch.trim().toLowerCase();
-  const remoteThreadIds = new Set(
-    searchResults
-      .filter((item) => item.projectId === projectId && item.threadId)
-      .map((item) => item.threadId),
+  const developmentByTurnRef = useRef(developmentByTurn);
+  useEffect(() => {
+    developmentByTurnRef.current = developmentByTurn;
+  }, [developmentByTurn]);
+  const recentOutputs = useMemo(
+    () => files.filter((file) => file.path.startsWith("outbox/")).slice(0, 3),
+    [files],
   );
-  const matchingTasks = tasks.filter(
-    (task) =>
-      task.title.toLowerCase().includes(recordQuery) ||
-      remoteThreadIds.has(task.threadId),
+  const recordQuery = recordSearch.trim().toLowerCase();
+  const remoteThreadIds = useMemo(
+    () => new Set(
+      searchResults
+        .filter((item) => item.projectId === projectId && item.threadId)
+        .map((item) => item.threadId),
+    ),
+    [projectId, searchResults],
+  );
+  const matchingTasks = useMemo(
+    () => tasks.filter(
+      (task) =>
+        task.title.toLowerCase().includes(recordQuery) ||
+        remoteThreadIds.has(task.threadId),
+    ),
+    [recordQuery, remoteThreadIds, tasks],
   );
   const taskSelected = focusedTask?.project === projectId ? focusedTask : undefined;
   const selectedTaskRecord = taskSelected ? tasks.find((task) => task.taskId === taskSelected.id && task.projectId === projectId) ??
     (focusedResult?.taskId === taskSelected.id && focusedResult.projectId === projectId ? focusedResult : undefined) : undefined;
   const historyTasks = taskSelected ? (selectedTaskRecord ? [selectedTaskRecord] : []) : matchingTasks;
-  const matchingThreads = threads.filter(
-    (thread) =>
-      thread.title.toLowerCase().includes(recordQuery) ||
-      remoteThreadIds.has(thread.threadId) ||
-      tasks.some(
-        (task) =>
-          task.threadId === thread.threadId &&
-          task.title.toLowerCase().includes(recordQuery),
-      ),
+  const matchingThreads = useMemo(
+    () => threads.filter(
+      (thread) =>
+        thread.title.toLowerCase().includes(recordQuery) ||
+        remoteThreadIds.has(thread.threadId) ||
+        tasks.some(
+          (task) =>
+            task.threadId === thread.threadId &&
+            task.title.toLowerCase().includes(recordQuery),
+        ),
+    ),
+    [recordQuery, remoteThreadIds, tasks, threads],
   );
   const visibleThreads = showArchived
     ? matchingThreads
     : recordSearch.trim()
       ? matchingThreads
       : matchingThreads.slice(0, 3);
-  const matchingFiles = files.filter(
-    (file) =>
-      (fileKind === "all" || file.path.startsWith(`${fileKind}/`)) &&
-      file.name.toLowerCase().includes(fileSearch.trim().toLowerCase()),
-  );
+  const matchingFiles = useMemo(() => {
+    const query = fileSearch.trim().toLowerCase();
+    return files.filter(
+      (file) =>
+        (fileKind === "all" || file.path.startsWith(`${fileKind}/`)) &&
+        file.name.toLowerCase().includes(query),
+    );
+  }, [fileKind, fileSearch, files]);
 
   useEffect(() => {
     threadIdRef.current = threadId;
@@ -1911,8 +1957,15 @@ export default function Home() {
 
   useEffect(() => {
     if (!authenticated) return;
-    const timer = window.setInterval(() => setUsageClock(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (document.visibilityState === "visible") setUsageClock(Date.now());
+    };
+    const timer = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [authenticated]);
 
   const loadProjects = useCallback(async () => {
@@ -1920,9 +1973,9 @@ export default function Home() {
     if (!response.ok) return;
     const body = (await response.json()) as { projects: Project[] };
     setProjects(body.projects);
-    if (!body.projects.some((project) => project.id === projectId))
+    if (!body.projects.some((project) => project.id === projectIdRef.current))
       setProjectId(body.projects[0]?.id ?? "default");
-  }, [projectId]);
+  }, []);
 
   const loadModels = useCallback(async (refresh = false) => {
     const response = await fetch(`/api/models${refresh ? "?refresh=1" : ""}`);
@@ -2208,19 +2261,20 @@ export default function Home() {
   }, [authenticated, projectId, loadProjectCore, loadThreads, updateRun]);
 
   useEffect(() => {
-    if (!authenticated || view !== 'chat') return;
-    developmentByTurn.forEach(task => void loadDevelopmentStatus(task));
-  }, [authenticated, developmentByTurn, loadDevelopmentStatus, view]);
+    if (!authenticated || view !== 'chat' || !developmentKey) return;
+    developmentByTurnRef.current.forEach(task => void loadDevelopmentStatus(task));
+  }, [authenticated, developmentKey, loadDevelopmentStatus, view]);
 
   useEffect(() => {
-    if (view !== 'chat') return;
-    const pending = [...developmentByTurn.values()].filter(task => developmentRemote[task.taskId]?.github?.ci?.status === 'pending');
+    if (view !== 'chat' || !developmentKey) return;
+    const pending = [...developmentByTurnRef.current.values()].filter(task => developmentRemote[task.taskId]?.github?.ci?.status === 'pending');
     if (!pending.length) return;
     const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
       pending.forEach(task => void loadDevelopmentStatus(task, true));
     }, 30_000);
     return () => window.clearTimeout(timer);
-  }, [developmentByTurn, developmentRemote, loadDevelopmentStatus, view]);
+  }, [developmentKey, developmentRemote, loadDevelopmentStatus, view]);
 
   useEffect(() => {
     showArchivedRef.current = showArchived;
@@ -2285,12 +2339,13 @@ export default function Home() {
     };
     const scheduleReconnect = () => {
       if (disposed || reconnectRef.current) return;
+      if (document.visibilityState !== "visible" || navigator.onLine === false) return;
       const attempt = reconnectAttemptRef.current;
       reconnectAttemptRef.current += 1;
       const delay = websocketReconnectDelay(attempt);
       reconnectRef.current = window.setTimeout(() => {
         reconnectRef.current = undefined;
-        connect();
+        if (document.visibilityState === "visible" && navigator.onLine !== false) connect();
       }, delay);
     };
     const connect = () => {
@@ -2313,30 +2368,31 @@ export default function Home() {
         }
         reconnectAttemptRef.current = 0;
         setConnection("已连接");
+        const activeProjectId = projectIdRef.current;
         const steer = steerPending.current;
-        if (steer?.projectId === projectId && steer.threadId === threadIdRef.current) {
+        if (steer?.projectId === activeProjectId && steer.threadId === threadIdRef.current) {
           socket.send(JSON.stringify({
             type: "turn.steer", clientRequestId: steer.id,
-            projectId, threadId: steer.threadId, turnId: steer.turnId, text: steer.text,
+            projectId: activeProjectId, threadId: steer.threadId, turnId: steer.turnId, text: steer.text,
           }));
         }
         if (threadIdRef.current) {
           socket.send(
             JSON.stringify({
               type: "thread.subscribe",
-              projectId,
+              projectId: activeProjectId,
               threadId: threadIdRef.current,
             }),
           );
-          void refreshThreadMessages(threadIdRef.current, projectId);
+          void refreshThreadMessages(threadIdRef.current, activeProjectId);
         }
         const storedPending = window.localStorage.getItem(
-          `palm:pending-turn:${projectId}`,
+          `palm:pending-turn:${activeProjectId}`,
         );
         if (storedPending) {
           try {
             const pending = JSON.parse(storedPending) as PendingTurn;
-            if (pending.projectId === projectId && pending.clientRequestId) {
+            if (pending.projectId === activeProjectId && pending.clientRequestId) {
               pendingTurnRef.current = pending;
               setDeliveryState("sending");
               socket.send(
@@ -2352,10 +2408,10 @@ export default function Home() {
               );
             }
           } catch {
-            window.localStorage.removeItem(`palm:pending-turn:${projectId}`);
+            window.localStorage.removeItem(`palm:pending-turn:${activeProjectId}`);
           }
         }
-        void loadProjectData(projectId);
+        void loadProjectData(activeProjectId);
         void recoverFinishedTasks();
       };
       reconnectNowRef.current = () => {
@@ -2482,7 +2538,7 @@ export default function Home() {
               ),
             );
           }
-          void loadProjectData(projectId);
+          void loadProjectData(projectIdRef.current);
           return;
         }
         if (message.type === "error") {
@@ -2689,7 +2745,6 @@ export default function Home() {
     handleFinishedTask,
     setSteerDelivery,
     updateRun,
-    projectId,
     recoverFinishedTasks,
     refreshThreadMessages,
   ]);
@@ -2764,7 +2819,9 @@ export default function Home() {
     window.addEventListener("pageshow", resumeVisibleView);
     window.addEventListener("palm-resume", resumeVisibleView);
     const timer = window.setInterval(syncVisibleView, 15_000);
-    const recoveryTimer = window.setInterval(recoverFinishedTasks, 60_000);
+    const recoveryTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void recoverFinishedTasks();
+    }, 60_000);
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("focus", resumeVisibleView);
@@ -3126,6 +3183,17 @@ export default function Home() {
     setGitOpen(true);
     await loadGitStatus(false);
   }
+
+  const openGitReviewRef = useRef(openGitReview);
+  useEffect(() => {
+    openGitReviewRef.current = openGitReview;
+  });
+  const handleReviewDevelopment = useCallback(() => {
+    void openGitReviewRef.current();
+  }, []);
+  const handleRefreshDevelopment = useCallback((task: DevelopmentTask) => {
+    void loadDevelopmentStatus(task, true);
+  }, [loadDevelopmentStatus]);
 
   async function runGitAction(
     action: "pull" | "push" | "commit" | "discard",
@@ -5557,21 +5625,23 @@ export default function Home() {
                     ? developmentByTurn.get(message.turnId)
                     : undefined;
                   const remote = task && developmentRemote[task.taskId];
-                  const development = task && (
-                    <DevelopmentResultCard
-                      result={{ ...task.developmentResult, github: remote?.github ?? task.developmentResult.github }}
-                      onReview={() => void openGitReview()}
-                      refreshing={remote?.refreshing ?? false}
-                      refreshError={remote?.error}
-                      onRefresh={() => void loadDevelopmentStatus(task, true)}
-                    />
-                  );
                   return (
                     <div key={message.id}>
                       <MessageRow message={message} projectId={projectId} files={files}
                         focused={focusedMessageId === message.id} onNotice={setNotice}
-                        development={message.role === "assistant" ? development : undefined} />
-                      {message.role === "user" && development}
+                        developmentTask={message.role === "assistant" ? task : undefined}
+                        developmentRemote={message.role === "assistant" ? remote : undefined}
+                        onReviewDevelopment={handleReviewDevelopment}
+                        onRefreshDevelopment={handleRefreshDevelopment} />
+                      {message.role === "user" && task && (
+                        <DevelopmentResultCard
+                          result={{ ...task.developmentResult, github: remote?.github ?? task.developmentResult.github }}
+                          onReview={handleReviewDevelopment}
+                          refreshing={remote?.refreshing ?? false}
+                          refreshError={remote?.error}
+                          onRefresh={() => handleRefreshDevelopment(task)}
+                        />
+                      )}
                       {message.role === "user" && steerDeliveries.some(entry =>
                         entry.threadId === threadId && entry.turnId === message.turnId &&
                         entry.text === message.text && entry.status !== "发送中"

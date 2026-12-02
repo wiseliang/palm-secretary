@@ -33,6 +33,7 @@ import cloud.wiseliang.palmsecretary.quizassistant.ocr.OcrRoutingDecider;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.UUID;
 
 public final class QuizAssistantAccessibilityService extends AccessibilityService {
@@ -40,10 +41,13 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
 
     private QuizOverlayController overlayController;
     private String foregroundPackage;
-    private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService networkExecutor = Executors.newFixedThreadPool(2);
+    private Future<?> activeNetworkTask;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean requestInProgress;
     private String activeRequestId;
+    private String cachedImeComponent;
+    private long cachedImeAtMs;
     private ScreenCaptureCoordinator captureCoordinator;
     private LocalOcrEngine ocrEngine;
     private QuizImageProcessor.EncodedImage pendingVisionImage;
@@ -121,9 +125,13 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
     }
 
     private boolean isCurrentInputMethod(String packageName) {
-        String component = Settings.Secure.getString(getContentResolver(),
-            Settings.Secure.DEFAULT_INPUT_METHOD);
-        return component != null && component.startsWith(packageName + "/");
+        long now = SystemClock.elapsedRealtime();
+        if (cachedImeComponent == null || now - cachedImeAtMs > 10_000L) {
+            cachedImeComponent = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.DEFAULT_INPUT_METHOD);
+            cachedImeAtMs = now;
+        }
+        return cachedImeComponent != null && cachedImeComponent.startsWith(packageName + "/");
     }
 
     @Override
@@ -141,11 +149,12 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
 
     @Override
     public void onDestroy() {
-        mainHandler.removeCallbacks(foregroundRefresh);
+        mainHandler.removeCallbacksAndMessages(null);
         foregroundRefreshPending = false;
         debug("disconnected");
         hideAllOverlays();
         QuizAssistantCoordinator.detach(this);
+        cancelActiveNetwork();
         activeRequestId = null;
         requestInProgress = false;
         networkExecutor.shutdownNow();
@@ -170,10 +179,18 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
             overlayController.showOverlay();
         }
         else {
+            cancelActiveNetwork();
             activeRequestId = null;
             requestInProgress = false;
             clearPendingImage();
             overlayController.hideOverlay();
+        }
+    }
+
+    private void cancelActiveNetwork() {
+        if (activeNetworkTask != null) {
+            activeNetworkTask.cancel(true);
+            activeNetworkTask = null;
         }
     }
 
@@ -358,7 +375,8 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
         overlayController.showOverlay(); overlayController.showAnalyzingImage();
         mainHandler.postDelayed(()->updateImageLoading(requestId,false),6_000);
         mainHandler.postDelayed(()->updateImageLoading(requestId,true),12_000);
-        networkExecutor.execute(()->{
+        cancelActiveNetwork();
+        activeNetworkTask = networkExecutor.submit(()->{
             try {
                 QuizApiClient.Response response=new QuizApiClient().analyzeVision(request,captureMode,image.bytes,
                     image.mimeType,image.width,image.height,cookie);
@@ -398,7 +416,8 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
         overlayController.showAnalyzing();
         mainHandler.postDelayed(() -> updateLoading(request.clientRequestId, false), 6_000);
         mainHandler.postDelayed(() -> updateLoading(request.clientRequestId, true), 12_000);
-        networkExecutor.execute(() -> {
+        cancelActiveNetwork();
+        activeNetworkTask = networkExecutor.submit(() -> {
             try {
                 long httpStartedAt = SystemClock.elapsedRealtime();
                 debug("quiz HTTP started: requestId=" + request.clientRequestId);
@@ -449,7 +468,7 @@ public final class QuizAssistantAccessibilityService extends AccessibilityServic
         overlayController.showError(error.getMessage(), "重试", this::captureQuestionOnce);
     }
 
-    private void ignoreActiveResult() { activeRequestId = null; requestInProgress=false; clearPendingImage(); }
+    private void ignoreActiveResult() { cancelActiveNetwork(); activeRequestId = null; requestInProgress=false; clearPendingImage(); }
 
     private void clearPendingImage() {
         if(pendingVisionImage!=null) { pendingVisionImage.clear(); pendingVisionImage=null; }

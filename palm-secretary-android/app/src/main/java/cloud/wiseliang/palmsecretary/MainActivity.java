@@ -76,7 +76,7 @@ public final class MainActivity extends Activity {
     private WebView webView;
     private ProgressBar progress;
     private ValueCallback<Uri[]> fileCallback;
-    private boolean resumed;
+    private volatile boolean resumed;
     private volatile boolean pageReady;
     private String pendingProjectId;
     private String pendingThreadId;
@@ -120,6 +120,7 @@ public final class MainActivity extends Activity {
         progress = findViewById(R.id.progress);
         configureWebView();
         configureNotifications();
+        cleanupOrphanedSharedCache();
         receiveSharedIntent(getIntent());
         receiveTaskTarget(getIntent());
 
@@ -260,7 +261,8 @@ public final class MainActivity extends Activity {
             Map<String, String> headers = new LinkedHashMap<>();
             headers.put("Cache-Control", "no-store");
             headers.put("Content-Length", Long.toString(shared.size));
-            headers.put("Content-Disposition", "attachment; filename=\"" + shared.name.replace("\"", "") + "\"");
+            String safeName = shared.name.replaceAll("[\\r\\n\"]", "");
+            headers.put("Content-Disposition", "attachment; filename=\"" + safeName + "\"");
             return new WebResourceResponse(shared.mimeType, null, 200, "OK", headers, input);
         } catch (Exception error) {
             synchronized (sharedFiles) {
@@ -307,8 +309,16 @@ public final class MainActivity extends Activity {
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
                 .build();
+            if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
             NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            manager.notify((int) (System.currentTimeMillis() & 0x7fffffff), notification);
+            if (manager == null) return;
+            try {
+                manager.notify((int) (System.currentTimeMillis() & 0x7fffffff), notification);
+            } catch (SecurityException ignored) {
+            }
         }
 
         @JavascriptInterface
@@ -443,11 +453,27 @@ public final class MainActivity extends Activity {
 
     private void openExternal(Uri uri) {
         if (uri == null) return;
+        String scheme = uri.getScheme();
+        if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme) && !"mailto".equalsIgnoreCase(scheme))) {
+            Toast.makeText(this, "不支持打开此类链接", Toast.LENGTH_LONG).show();
+            return;
+        }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException ignored) {
             Toast.makeText(this, "无法打开此链接", Toast.LENGTH_LONG).show();
         }
+    }
+
+    private void cleanupOrphanedSharedCache() {
+        shareExecutor.execute(() -> {
+            File directory = new File(getCacheDir(), "shared-files");
+            File[] stale = directory.listFiles();
+            if (stale == null) return;
+            for (File file : stale) {
+                if (file.isFile()) file.delete();
+            }
+        });
     }
 
     private void loadHome() {
@@ -654,14 +680,23 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        ServiceWorkerController.getInstance().setServiceWorkerClient(null);
         if (fileCallback != null) fileCallback.onReceiveValue(null);
         shareExecutor.shutdownNow();
         synchronized (sharedFiles) {
             for (SharedFile shared : sharedFiles.values()) shared.cacheFile.delete();
             sharedFiles.clear();
         }
-        webView.stopLoading();
-        webView.destroy();
+        if (webView != null) {
+            webView.stopLoading();
+            webView.removeJavascriptInterface("PalmNative");
+            webView.setWebViewClient(new WebViewClient());
+            if (webView.getParent() instanceof android.view.ViewGroup) {
+                ((android.view.ViewGroup) webView.getParent()).removeView(webView);
+            }
+            webView.destroy();
+            webView = null;
+        }
         super.onDestroy();
     }
 }
