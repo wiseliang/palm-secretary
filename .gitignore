@@ -42,8 +42,6 @@
 **/*.csr
 **/*.pem
 **/*.apk
-**/*.hap
-**/*.app
 **/*.idsig
 **/local.properties
 **/*.log

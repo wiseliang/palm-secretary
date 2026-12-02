@@ -8,7 +8,7 @@
 - 源码归档 SHA256：`88805eee86f5ca8ab8b092f616c01b3b7d68821c2ff57754f585c5fd9b56be04`
 - 只读仓库入口：`/home/codex/workspace/projects/obsidian-vault`，实际为 `/home/codex/obsidian-vault`。
 
-本地和 Linux 环境的 check、完整回归（含 v029）及构建通过。Linux 回归使用独立 validation 目录，并补充 Android 的 MainActivity.java / AndroidManifest.xml / app/build.gradle 与 Harmony 的 Index.ets，满足旧测试跨项目的源码读取依赖。
+本地和 Linux 环境的 check、完整回归（含 v029）及构建通过。Linux 回归使用独立 validation 目录，并补充当时回归所需的跨项目源码。
 
 浏览器验收覆盖目录、中文搜索、双链与中文锚点、表格和 Callout、图片、脚本不执行、刷新恢复、浏览器后退、缺失链接提示、深色模式以及 320px/390px 手机布局。线上真实登录态下确认 1 篇笔记可读、可搜索，桌面与手机页面无脚本错误；验证会话已注销。未修改 Obsidian 文件。
 
