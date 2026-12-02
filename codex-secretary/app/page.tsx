@@ -2120,8 +2120,15 @@ export default function Home() {
           targetThreadId !== threadIdRef.current || targetProjectId !== projectIdRef.current) return current;
         // Healthy streams own active text. Recovery snapshots only merge when idle or forced.
         if (runningRef.current && !force) return current;
-        const synced = restored.map(item => ({ ...item, pending: !item.sealed && taskRunning &&
-          item.role === "assistant" && item.turnId === restored.at(-1)?.turnId }));
+        let activeTurnId = taskRunning ? restored.at(-1)?.turnId : undefined;
+        if (revision !== streamRevisionRef.current) {
+          // A forced refresh can outlive the turn that requested it.
+          activeTurnId = runningRef.current
+            ? runCoordinator.current.turnId ?? restored.at(-1)?.turnId
+            : undefined;
+        }
+        const synced = restored.map(item => ({ ...item, pending: !item.sealed && !!activeTurnId &&
+          item.role === "assistant" && item.turnId === activeTurnId }));
         return mergeSnapshot(current, synced);
       });
       return true;
