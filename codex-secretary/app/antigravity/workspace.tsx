@@ -286,6 +286,7 @@ export default function Workspace() {
   }
 
   function chooseProject(id: string) {
+    setNotice(null);
     void refresh({ projectId: id, chatId: null });
   }
 
@@ -511,7 +512,6 @@ export default function Workspace() {
                 {!!focusedTurn && <button type="button" className="ag-button" onClick={() => void refresh({ projectId, chatId })}>回到最新回复</button>}
                 {!panel && !switching && !!data.reviewCount && !focusedTurn && <button type="button" className="ag-button ag-review-open" onClick={() => openPanel('tasks')}>有 {data.reviewCount} 个中断任务待核对</button>}
                 {archived && <p className="ag-muted ag-archive-note">此范围已归档，可在「项目工具」中恢复。</p>}
-                {switching && fault && <button type="button" className="ag-button" onClick={() => void refresh()}>重试切换</button>}
                 {!switching && !!data.permission && !!currentJob && (
                   <section className="ag-approval" aria-label="操作审批">
                     <div><ShieldCheck size={20} /><strong>操作审批</strong></div>
@@ -628,7 +628,7 @@ export default function Workspace() {
             <input className="ag-input" type="text" id="ag-create-name" name="name" maxLength={panel === 'project' ? 50 : 80} required />
             <button className="ag-button ag-primary" disabled={pending === 'create'}>{pending === 'create' ? '正在创建…' : '创建'}</button>
           </form>}
-          <NoticeLine notice={notice} />
+          <NoticeLine notice={notice ?? (panel === 'projects' && fault ? { text: fault.message, error: true } : null)} />
         </Dialog>
       )}
     </div>
