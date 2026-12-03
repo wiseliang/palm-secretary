@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getSnapshotConditional, post, WorkspaceError, type FileItem, type Scope, type Snapshot, type Turn } from './api';
 
+const switchTimeoutMs = 15_000;
+
 function sameFileList(a: FileItem[], b: FileItem[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -65,15 +67,25 @@ export function useWorkspace() {
       etagRef.current = null;
       setSwitching(true);
       setFault(null);
+    } else if (switchPending.current && request.current) {
+      // A background refresh must not cancel the requested project or conversation.
+      return;
     }
+    const isSwitch = switchPending.current;
     request.current?.abort();
     const current = new AbortController();
     request.current = current;
+    let timedOut = false;
+    const timeout = isSwitch ? window.setTimeout(() => {
+      timedOut = true;
+      current.abort();
+    }, switchTimeoutMs) : undefined;
     try {
       const response = await getSnapshotConditional(scope.current, etagRef.current, current.signal);
       if (current.signal.aborted) return;
       etagRef.current = response.etag;
       if (response.notModified) {
+        if (isSwitch) throw new WorkspaceError('未收到所选项目或对话，请重新选择。', 0);
         setFault(null);
         return dataRef.current ?? undefined;
       }
@@ -100,10 +112,17 @@ export function useWorkspace() {
       if (url.href !== window.location.href) window.history.replaceState(window.history.state, '', url);
       return snapshot;
     } catch (error) {
-      if (current.signal.aborted) return;
+      if (current.signal.aborted && !timedOut) return;
       etagRef.current = null;
-      setFault(error instanceof WorkspaceError ? error : new WorkspaceError('连接中断，正在尝试恢复。', 0));
+      if (isSwitch) {
+        scope.current = confirmed.current;
+        switchPending.current = false;
+        setSwitching(false);
+      }
+      setFault(timedOut ? new WorkspaceError('切换超时，已保留原项目和对话，请重试。', 0)
+        : error instanceof WorkspaceError ? error : new WorkspaceError('连接中断，正在尝试恢复。', 0));
     } finally {
+      window.clearTimeout(timeout);
       if (request.current === current) request.current = null;
     }
   }, []);
